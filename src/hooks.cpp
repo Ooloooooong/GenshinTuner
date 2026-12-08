@@ -92,6 +92,7 @@ int    g_frameInGroup   = 0;
 double g_groupStart     = 0.0;
 int    g_presentCounter = 0;
 unsigned long long g_presentTicks = 0;
+static volatile unsigned long long g_totalPresents = 0;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 
@@ -373,6 +374,16 @@ static void DumpLoadedModule(const std::wstring& name)
     Log::Info("dump: %ls -> %ls (%u bytes, base=%p)", name.c_str(), out.c_str(), size, h);
 }
 
+static DWORD WINAPI HeartbeatThread(LPVOID)
+{
+    for (int i = 1; i <= 120; ++i)
+    {
+        Sleep(5000);
+        Log::Info("alive t=%ds presents=%llu", i * 5, (unsigned long long)g_totalPresents);
+    }
+    return 0;
+}
+
 static DWORD WINAPI DumpOnlyThread(LPVOID)
 {
     for (int i = 0; i < 6; ++i)
@@ -580,6 +591,8 @@ static bool g_firstPresent = false;
 static bool PreFrame(UINT sync, UINT& outSync)
 {
     Config& c = Config::Get();
+
+    ++g_totalPresents;
 
     if (!g_firstPresent)
     {
@@ -992,6 +1005,7 @@ void Hooks::Init()
     {
         Log::Info("dump-only mode: hooks disabled, dumping module image");
         CreateThread(nullptr, 0, DumpOnlyThread, nullptr, 0, nullptr);
+        CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
         return;
     }
 
@@ -1026,9 +1040,13 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 
+    CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
+
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
 
 
 

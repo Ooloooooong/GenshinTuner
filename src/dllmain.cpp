@@ -60,5 +60,10 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
         HANDLE h = CreateThread(nullptr, 0, BootThread, nullptr, 0, nullptr);
         if (h) CloseHandle(h);
     }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        Log::Info("DLL_PROCESS_DETACH: process is exiting");
+        Log::Close();
+    }
     return TRUE;
 }
