@@ -685,6 +685,9 @@ static bool PreFrame(UINT sync, UINT& outSync)
     {
         g_firstPresent = true;
         Log::Info("first Present call (sync=%u)", sync);
+
+        if (c.targetFpsThread && c.targetFpsValue != 0)
+            CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
     }
 
     HandleScanHotkeys();
@@ -1166,14 +1169,14 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 
-    if (Config::Get().targetFpsThread && Config::Get().targetFpsValue != 0)
-        CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
+
 
     CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
 
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
 
 
 
