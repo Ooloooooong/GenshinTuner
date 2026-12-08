@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
+#include <psapi.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -41,9 +43,107 @@ double g_groupStart     = 0.0;
 bool   g_groupInit      = false;
 int    g_presentCounter = 0;
 
+static std::vector<uintptr_t> g_int60, g_int30, g_float60, g_float30;
+static bool g_have60 = false;
+
+static void ScanWritable(int ivalue, float fvalue, bool isFloat,
+                         std::vector<uintptr_t>& out)
+{
+    out.clear();
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    MODULEINFO mi = {};
+    if (!GetModuleInformation(GetCurrentProcess(), exe, &mi, sizeof(mi)))
+        return;
+
+    BYTE* base = (BYTE*)mi.lpBaseOfDll;
+    BYTE* end  = base + mi.SizeOfImage;
+
+    for (BYTE* p = base; p < end; )
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)))
+            break;
+
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)))
+        {
+            BYTE* s = (BYTE*)mbi.BaseAddress;
+            BYTE* e = s + mbi.RegionSize;
+
+            for (BYTE* q = s; q + 4 <= e; q += 4)
+            {
+                if (isFloat)
+                {
+                    float v = *(float*)q;
+                    if (fabsf(v - fvalue) < 0.0006f)
+                        out.push_back((uintptr_t)q);
+                }
+                else
+                {
+                    if (*(int*)q == ivalue)
+                        out.push_back((uintptr_t)q);
+                }
+            }
+        }
+
+        p = (BYTE*)mbi.BaseAddress + mbi.RegionSize;
+    }
+
+    Log::Info("Scan %s %d/%.5f: %zu candidates",
+              isFloat ? "float" : "int", ivalue, fvalue, out.size());
+}
+
+static void PrintMatches(const char* tag,
+                         const std::vector<uintptr_t>& a,
+                         const std::vector<uintptr_t>& b)
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    size_t n = 0;
+
+    for (auto x : a)
+    {
+        for (auto y : b)
+        {
+            if (x == y)
+            {
+                Log::Info("%s match: %p offset=0x%llX", tag, (void*)x,
+                          (unsigned long long)(x - (uintptr_t)exe));
+                ++n;
+                break;
+            }
+        }
+    }
+
+    Log::Info("%s matches: %zu", tag, n);
+}
+
+static void HandleScanHotkeys()
+{
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F8) & 1))
+    {
+        ScanWritable(60, 0.01667f, false, g_int60);
+        ScanWritable(0, 0.01667f, true, g_float60);
+        g_have60 = true;
+        Log::Info("Ctrl+F8: captured 60fps state");
+    }
+
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F9) & 1) && g_have60)
+    {
+        ScanWritable(30, 0.03333f, false, g_int30);
+        ScanWritable(0, 0.03333f, true, g_float30);
+        PrintMatches("INT", g_int60, g_int30);
+        PrintMatches("FLOAT", g_float60, g_float30);
+        Log::Info("Ctrl+F9: intersection done");
+    }
+}
 HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     Config& c = Config::Get();
+
+    HandleScanHotkeys();
 
     if (!g_origPresent)
         return E_FAIL;
@@ -361,5 +461,8 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 }
+
+
+
 
 

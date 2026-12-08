@@ -20,9 +20,10 @@ target_include_directories(GenshinTuner PRIVATE
 )
 
 target_compile_definitions(GenshinTuner PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
-target_link_libraries(GenshinTuner PRIVATE minhook d3d11 dxgi winmm)
+target_link_libraries(GenshinTuner PRIVATE minhook d3d11 dxgi winmm psapi)
 
 set_target_properties(GenshinTuner PROPERTIES
     OUTPUT_NAME "version"
     PREFIX ""
 )
+
