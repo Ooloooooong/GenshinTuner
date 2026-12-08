@@ -18,7 +18,12 @@ static void BuildIniPath()
     if (slash)
         slash[1] = L'\0';
     wcscpy_s(g_iniPath, exePath);
-    wcscat_s(g_iniPath, L"GenshinTuner.ini");
+    wcscat_s(g_iniPath, L"config.ini");
+    if (GetFileAttributesW(g_iniPath) == INVALID_FILE_ATTRIBUTES)
+    {
+        wcscpy_s(g_iniPath, exePath);
+        wcscat_s(g_iniPath, L"GenshinTuner.ini");
+    }
 }
 
 static DWORD WINAPI BootThread(LPVOID)
@@ -49,4 +54,5 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
     }
     return TRUE;
 }
+
 

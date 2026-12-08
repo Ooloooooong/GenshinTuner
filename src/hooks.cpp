@@ -111,6 +111,74 @@ void HookSwapChain(IDXGISwapChain* sc)
     }
 }
 
+static void HookPresentGlobally()
+{
+    if (g_origPresent)
+        return;
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc   = DefWindowProcW;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"GenshinTunerTempWnd";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        Log::Info("HookPresentGlobally: CreateWindow failed");
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount       = 1;
+    sd.BufferDesc.Width  = 64;
+    sd.BufferDesc.Height = 64;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow      = hwnd;
+    sd.SampleDesc.Count  = 1;
+    sd.Windowed          = TRUE;
+
+    ID3D11Device*        dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain*      sc  = nullptr;
+    D3D_FEATURE_LEVEL    fl  = D3D_FEATURE_LEVEL_11_0;
+
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                   nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    if (SUCCEEDED(hr) && dev) {
+        IDXGIDevice*  dxgiDev = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory* factory = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev)) && dxgiDev &&
+            SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter &&
+            SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory), (void**)&factory)) && factory) {
+            factory->CreateSwapChain(dev, &sd, &sc);
+        }
+        if (factory) factory->Release();
+        if (adapter) adapter->Release();
+        if (dxgiDev) dxgiDev->Release();
+    }
+
+    if (sc) {
+        void** vtbl        = *(void***)sc;
+        void*  presentAddr = vtbl[8];
+        if (!g_origPresent &&
+            MH_CreateHook(presentAddr, (void*)Hook_Present, (void**)&g_origPresent) == MH_OK &&
+            MH_EnableHook(presentAddr) == MH_OK)
+            Log::Info("Present globally hooked at %p (orig=%p)", presentAddr, g_origPresent);
+        else
+            Log::Info("Present global hook failed");
+        sc->Release();
+    } else {
+        Log::Info("HookPresentGlobally: swapchain creation failed 0x%08X", hr);
+    }
+
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+}
 HRESULT WINAPI Hook_CreateDeviceAndSwapChain(
     IDXGIAdapter* adapter, D3D_DRIVER_TYPE driverType, HMODULE software,
     UINT flags, const D3D_FEATURE_LEVEL* featureLevels, UINT featureLevelCount,
@@ -182,12 +250,13 @@ bool ReplaceMethod(void* methodInfo, void* newPtr, void** oldPtr)
 HMODULE FindIl2CppModule()
 {
     const wchar_t* names[] = {
+        nullptr,
         L"GameAssembly.dll",
         L"UnityPlayer.dll",
         L"UserAssembly.dll",
     };
     for (const wchar_t* n : names) {
-        HMODULE h = GetModuleHandleW(n);
+        HMODULE h = n ? GetModuleHandleW(n) : GetModuleHandleW(nullptr);
         if (h && GetProcAddress(h, "il2cpp_domain_get"))
             return h;
     }
@@ -289,5 +358,8 @@ void Hooks::Init()
         Log::Info("d3d11.dll not loaded, swapchain hook unavailable");
     }
 
+    HookPresentGlobally();
     HookIl2Cpp();
 }
+
+
