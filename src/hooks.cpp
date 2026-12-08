@@ -93,6 +93,8 @@ double g_groupStart     = 0.0;
 int    g_presentCounter = 0;
 unsigned long long g_presentTicks = 0;
 static volatile unsigned long long g_totalPresents = 0;
+static volatile bool g_drawEnabled = true;
+static volatile unsigned long long g_drawCalls = 0;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 static unsigned long long g_tfpsWrites = 0;
@@ -599,6 +601,7 @@ static void HandleScanHotkeys()
         if (v < 120)      v = 120;
         else if (v < 240) v = 240;
         else if (v < 667) v = 667;
+        else if (v < 1600) v = 1600;
         else              v = 0;
         g_rtFrameLimit = v;
         Log::Info("hotkey: frameLimitFps -> %d (%.3f ms per logic frame)",
@@ -791,8 +794,14 @@ static void TickFpsMeter()
 
         const int every = (g_rtRenderEveryN == INT_MIN) ? c.renderEveryNFrames : g_rtRenderEveryN;
         const int lim   = (g_rtFrameLimit == INT_MIN) ? c.frameLimitFps : g_rtFrameLimit;
-        Log::Info("loop fps = %.2f  (presents=%llu, limit=%d, throttle=%d, tfps=%d, cache=%d)",
-                  g_fpsLast, (unsigned long long)g_totalPresents, lim, every, tfps, cache);
+
+        static unsigned long long lastDraws = 0;
+        const unsigned long long drawsNow = g_drawCalls;
+        const double drawsPerSec = double(drawsNow - lastDraws) / dt;
+        lastDraws = drawsNow;
+
+        Log::Info("loop fps = %.2f  (presents=%llu, limit=%d, throttle=%d, draws/s=%.0f, tfps=%d, cache=%d)",
+                  g_fpsLast, (unsigned long long)g_totalPresents, lim, every, drawsPerSec, tfps, cache);
     }
 }
 
@@ -879,10 +888,19 @@ static bool PreFrame(UINT sync, UINT& outSync)
         }
     }
 
-    // ---- render throttle --------------------------------------------------
+    // ---- render throttle + draw skip --------------------------------------
+    ++g_presentCounter;
+
     bool doPresent = true;
     if (effEvery > 1)
-        doPresent = (++g_presentCounter % effEvery) == 0;
+        doPresent = (g_presentCounter % effEvery) == 0;
+
+    // the draw hooks fire *before* Present, so the flag has to be armed one
+    // frame ahead: frame N+1 draws exactly when frame N+1 will present.
+    if (c.skipDraws && effEvery > 1)
+        g_drawEnabled = ((g_presentCounter + 1) % effEvery) == 0;
+    else
+        g_drawEnabled = true;
 
     outSync = c.disableVSync ? 0 : sync;
     return doPresent;
@@ -912,6 +930,108 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
 
     return g_origPresent1(sc, s, flags, pp);
 }
+
+// ---------------------------------------------------------------------------
+//  draw-call skip: this is the actual "logic / render split".
+//  On frames we are not going to present we drop the draw calls before they
+//  reach the driver, so neither the CPU submission cost nor the GPU work is
+//  paid. That is what lets the logic loop run many times faster than the
+//  rendered frame rate.
+// ---------------------------------------------------------------------------
+using DrawIndexedFn          = void(WINAPI*)(ID3D11DeviceContext*, UINT, UINT, INT);
+using DrawFn                 = void(WINAPI*)(ID3D11DeviceContext*, UINT, UINT);
+using DrawIndexedInstancedFn = void(WINAPI*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+using DrawInstancedFn        = void(WINAPI*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+using DrawAutoFn             = void(WINAPI*)(ID3D11DeviceContext*);
+using DrawIndirectFn         = void(WINAPI*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using DispatchFn             = void(WINAPI*)(ID3D11DeviceContext*, UINT, UINT, UINT);
+
+static DrawIndexedFn          g_oDrawIndexed          = nullptr;
+static DrawFn                 g_oDraw                 = nullptr;
+static DrawIndexedInstancedFn g_oDrawIndexedInstanced = nullptr;
+static DrawInstancedFn        g_oDrawInstanced        = nullptr;
+static DrawAutoFn             g_oDrawAuto             = nullptr;
+static DrawIndirectFn         g_oDrawIndexedIndirect  = nullptr;
+static DrawIndirectFn         g_oDrawInstancedIndirect = nullptr;
+static DispatchFn             g_oDispatch             = nullptr;
+static DispatchFn             g_oDispatchIndirect     = nullptr;
+
+void WINAPI Hook_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawIndexed) g_oDrawIndexed(c, n, s, b);
+}
+void WINAPI Hook_Draw(ID3D11DeviceContext* c, UINT n, UINT s)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDraw) g_oDraw(c, n, s);
+}
+void WINAPI Hook_DrawIndexedInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, INT b, UINT si)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawIndexedInstanced) g_oDrawIndexedInstanced(c, n, inst, s, b, si);
+}
+void WINAPI Hook_DrawInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, UINT si)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawInstanced) g_oDrawInstanced(c, n, inst, s, si);
+}
+void WINAPI Hook_DrawAuto(ID3D11DeviceContext* c)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawAuto) g_oDrawAuto(c);
+}
+void WINAPI Hook_DrawIndexedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawIndexedIndirect) g_oDrawIndexedIndirect(c, b, o);
+}
+void WINAPI Hook_DrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDrawInstancedIndirect) g_oDrawInstancedIndirect(c, b, o);
+}
+void WINAPI Hook_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDispatch) g_oDispatch(c, x, y, z);
+}
+void WINAPI Hook_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
+{
+    ++g_drawCalls;
+    if (g_drawEnabled && g_oDispatchIndirect) g_oDispatchIndirect(c, b, o);
+}
+
+static void InstallDrawHooks(void** vtbl, const char* tag)
+{
+    if (!vtbl || g_oDraw)
+        return;
+
+    struct { int idx; void* fn; void** orig; const char* name; } slots[] = {
+        { 12, (void*)Hook_DrawIndexed,           (void**)&g_oDrawIndexed,           "DrawIndexed" },
+        { 13, (void*)Hook_Draw,                  (void**)&g_oDraw,                  "Draw" },
+        { 20, (void*)Hook_DrawIndexedInstanced,  (void**)&g_oDrawIndexedInstanced,  "DrawIndexedInstanced" },
+        { 21, (void*)Hook_DrawInstanced,         (void**)&g_oDrawInstanced,         "DrawInstanced" },
+        { 38, (void*)Hook_DrawAuto,              (void**)&g_oDrawAuto,              "DrawAuto" },
+        { 39, (void*)Hook_DrawIndexedIndirect,   (void**)&g_oDrawIndexedIndirect,   "DrawIndexedIndirect" },
+        { 40, (void*)Hook_DrawInstancedIndirect, (void**)&g_oDrawInstancedIndirect, "DrawInstancedIndirect" },
+        { 41, (void*)Hook_Dispatch,              (void**)&g_oDispatch,              "Dispatch" },
+        { 42, (void*)Hook_DispatchIndirect,      (void**)&g_oDispatchIndirect,      "DispatchIndirect" },
+    };
+
+    int ok = 0;
+    for (auto& s : slots)
+    {
+        void* target = vtbl[s.idx];
+        if (!target)
+            continue;
+        if (MH_CreateHook(target, s.fn, s.orig) == MH_OK &&
+            MH_EnableHook(target) == MH_OK)
+            ++ok;
+    }
+    Log::Info("%s: draw hooks installed %d/%d", tag, ok, (int)(sizeof(slots) / sizeof(slots[0])));
+}
+
 // ---------------------------------------------------------------------------
 //  D3D11 device / swapchain creation
 // ---------------------------------------------------------------------------
@@ -964,6 +1084,19 @@ void HookSwapChain(IDXGISwapChain* sc)
         return;
 
     InstallPresentHooks(*(void***)sc, "swapchain");
+
+    ID3D11Device* dev = nullptr;
+    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev)) && dev)
+    {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        if (ctx)
+        {
+            InstallDrawHooks(*(void***)ctx, "swapchain-ctx");
+            ctx->Release();
+        }
+        dev->Release();
+    }
 }
 
 static void HookPresentGlobally()
@@ -1021,6 +1154,9 @@ static void HookPresentGlobally()
     } else {
         Log::Info("HookPresentGlobally: swapchain creation failed 0x%08X", hr);
     }
+
+    if (ctx)
+        InstallDrawHooks(*(void***)ctx, "global-ctx");
 
     if (ctx) ctx->Release();
     if (dev) dev->Release();
