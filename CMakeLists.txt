@@ -24,9 +24,11 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(minhook)
 target_link_libraries(GenshinTuner PRIVATE minhook)
+target_include_directories(GenshinTuner PRIVATE ${minhook_SOURCE_DIR}/include)
 
 set_target_properties(GenshinTuner PROPERTIES
     OUTPUT_NAME "version"
     PREFIX ""
 )
+
 
