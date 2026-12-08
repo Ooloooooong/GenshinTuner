@@ -157,6 +157,7 @@ void Config::Load()
 
     c.probeInterval     = ReadInt(L"ProbeInterval", 60);
     c.writeEveryFrame   = ReadBool(L"WriteEveryFrame", true);
+    c.targetFpsThread   = ReadBool(L"TargetFpsThread", false);
     c.unlockFrameRate   = ReadBool(L"UnlockFrameRate", false);
 
     ReadPatchList(L"PatchOffsets", c.patches);
@@ -178,6 +179,7 @@ void Config::Load()
     if (c.probeInterval < 0)       c.probeInterval = 0;
     if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
+
 
 
 

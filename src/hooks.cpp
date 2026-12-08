@@ -97,6 +97,7 @@ static volatile unsigned long long g_totalPresents = 0;
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 
 static void ApplyPatches(bool apply);
+static bool IsCommitted(const void* addr, size_t len);
 
 // fps meter (counts loop iterations, i.e. logic frames)
 static unsigned long long g_fpsFrames = 0;
@@ -437,6 +438,40 @@ static void DumpConfiguredCode()
             DumpCode(rva, 0, 96);
     }
 }
+static DWORD WINAPI FpsWriterThread(LPVOID)
+{
+    Config& c = Config::Get();
+    BYTE* base = ModBase();
+    if (!base)
+        return 0;
+
+    Log::Info("fps writer thread: value=%d, %zu offsets", c.targetFpsValue, c.targetFpsOffsets.size());
+
+    int* targets[8] = {};
+    size_t n = 0;
+    for (int off : c.targetFpsOffsets)
+    {
+        if (off > 0 && n < 8 && IsCommitted(base + off, 4))
+            targets[n++] = (int*)(base + off);
+    }
+
+    if (n == 0)
+    {
+        Log::Info("fps writer thread: no valid targets");
+        return 0;
+    }
+
+    const int v = c.targetFpsValue;
+    for (;;)
+    {
+        for (size_t i = 0; i < n; ++i)
+            *targets[i] = v;
+
+        _mm_pause();
+    }
+    return 0;
+}
+
 static DWORD WINAPI AutoScanThread(LPVOID)
 {
     Sleep(6000);
@@ -1131,11 +1166,16 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 
+    if (Config::Get().targetFpsThread && Config::Get().targetFpsValue != 0)
+        CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
+
     CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
 
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
 
 
 

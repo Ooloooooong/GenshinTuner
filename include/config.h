@@ -28,6 +28,7 @@ struct Config {
     float            deltaTimeValue = 0.0f; // 0 = probe only
     int              probeInterval  = 60;   // log every N Present calls
     bool             writeEveryFrame = true;
+    bool             targetFpsThread = false;  // continuous high-frequency writer
 
     // ---- code patches -----------------------------------------------------
     std::vector<PatchEntry> patches;        // NOP these code ranges at load
@@ -48,6 +49,7 @@ struct Config {
 };
 
 extern wchar_t g_iniPath[MAX_PATH];
+
 
 
 
