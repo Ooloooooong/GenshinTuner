@@ -34,6 +34,11 @@ struct Config {
     std::wstring            dumpModule;     // dump this loaded module's image
     bool                    dumpOnly = false; // no hooks, only dump
     bool                    patchOnLoad = false;
+    bool                    autoXref = false;
+    std::vector<int>        dumpCodeRvas;
+    int                     hkPatchOn  = 0x76;  // F7
+    int                     hkPatchOff = 0x77;  // F8
+    int                     hkDumpCode = 0x78;  // F9
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;
@@ -43,5 +48,6 @@ struct Config {
 };
 
 extern wchar_t g_iniPath[MAX_PATH];
+
 
 

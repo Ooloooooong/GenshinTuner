@@ -164,6 +164,12 @@ void Config::Load()
     c.dumpModule = ReadString(L"DumpModule", L"");
     c.dumpOnly   = ReadBool(L"DumpOnly", false);
     c.patchOnLoad = ReadBool(L"PatchOnLoad", false);
+    c.autoXref    = ReadBool(L"AutoXref", false);
+    c.hkPatchOn   = ReadInt(L"HotkeyPatchOn", 0x76);
+    c.hkPatchOff  = ReadInt(L"HotkeyPatchOff", 0x77);
+    c.hkDumpCode  = ReadInt(L"HotkeyDumpCode", 0x78);
+
+    ReadHexList(L"DumpCodeRvas", c.dumpCodeRvas);
 
     if (c.fixedDeltaTime <= 0.0f)  c.fixedDeltaTime = 0.001499f;
     if (c.groupSize <= 0)          c.groupSize = 1;
@@ -172,6 +178,7 @@ void Config::Load()
     if (c.probeInterval < 0)       c.probeInterval = 0;
     if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
+
 
 
 

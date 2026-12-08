@@ -428,53 +428,61 @@ static DWORD WINAPI DumpOnlyThread(LPVOID)
     return 0;
 }
 
+static void DumpConfiguredCode()
+{
+    Config& c = Config::Get();
+    for (int rva : c.dumpCodeRvas)
+    {
+        if (rva > 0)
+            DumpCode(rva, 0, 96);
+    }
+}
 static DWORD WINAPI AutoScanThread(LPVOID)
 {
     Sleep(6000);
-    Log::Info("auto xref scan");
-    ScanAllXrefs();
+    if (Config::Get().autoXref)
+    {
+        Log::Info("auto xref scan");
+        ScanAllXrefs();
+    }
 
-    Sleep(4000);
+    Sleep(2000);
+    DumpConfiguredCode();
     DumpLoadedModule(Config::Get().dumpModule);
     return 0;
 }
 
+
 static void HandleScanHotkeys()
 {
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-        (GetAsyncKeyState(VK_F8) & 1))
+    Config& c = Config::Get();
+
+    // single keys, no modifiers: F7 / F8 / F9 / F10
+    if (GetAsyncKeyState(c.hkPatchOn) & 1)
     {
-        ScanWritable(60, 0.01667f, false, g_int60);
-        ScanWritable(0, 0.01667f, true, g_float60);
-        g_have60 = true;
-        Log::Info("Ctrl+F8: captured 60fps state");
+        Log::Info("hotkey: apply patches");
+        ApplyPatches(true);
     }
 
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-        (GetAsyncKeyState(VK_F9) & 1) && g_have60)
+    if (GetAsyncKeyState(c.hkPatchOff) & 1)
     {
-        ScanWritable(30, 0.03333f, false, g_int30);
-        ScanWritable(0, 0.03333f, true, g_float30);
-        PrintMatches("INT", g_int60, g_int30);
-        PrintMatches("FLOAT", g_float60, g_float30);
-        Log::Info("Ctrl+F9: intersection done");
+        Log::Info("hotkey: restore patches");
+        ApplyPatches(false);
     }
 
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-        (GetAsyncKeyState(VK_F5) & 1))
+    if (GetAsyncKeyState(c.hkDumpCode) & 1)
     {
-        Log::Info("Ctrl+F5: module dump");
-        DumpLoadedModule(Config::Get().dumpModule);
+        Log::Info("hotkey: dump code");
+        DumpConfiguredCode();
+        DumpWindows();
     }
 
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-        (GetAsyncKeyState(VK_F6) & 1))
+    if (GetAsyncKeyState(VK_F10) & 1)
     {
-        Log::Info("Ctrl+F6: xref scan");
-        ScanAllXrefs();
+        Log::Info("hotkey: module dump");
+        DumpLoadedModule(c.dumpModule);
     }
 }
-
 static void HandleLiveHotkeys()
 {
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -1075,6 +1083,12 @@ static void ApplyPatches(bool apply)
 // ---------------------------------------------------------------------------
 void Hooks::Init()
 {
+    {
+        Config& hc = Config::Get();
+        Log::Info("hotkeys: 0x%X=patch on, 0x%X=patch off, 0x%X=dump code, F10=module dump",
+                  hc.hkPatchOn, hc.hkPatchOff, hc.hkDumpCode);
+    }
+
     if (Config::Get().patchOnLoad)
         ApplyPatches(true);
 
@@ -1122,6 +1136,9 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
+
 
 
 
