@@ -264,6 +264,12 @@ static int ScanXrefsFor(int rva, const char* label)
         {
             for (BYTE* q = s; q + 10 <= e; ++q)
             {
+                const BYTE b0 = q[0];
+                if (!(b0 == 0xF3 || b0 == 0xF2 || b0 == 0x8B || b0 == 0x89 ||
+                      b0 == 0x3B || b0 == 0x39 || b0 == 0x03 || b0 == 0x2B ||
+                      b0 == 0xC7 || b0 == 0x83 || b0 == 0x81 || b0 == 0x48))
+                    continue;
+
                 for (const XrefPat& pt : kXrefPats)
                 {
                     if (memcmp(q, pt.pre, (size_t)pt.preLen) != 0)
@@ -290,7 +296,7 @@ static int ScanXrefsFor(int rva, const char* label)
                                   label,
                                   (unsigned long long)(q - base),
                                   pt.name);
-                        DumpCode((int)(q - base), 24, 40);
+                        if (found < 6) DumpCode((int)(q - base), 24, 40);
                         ++found;
                     }
                 }
@@ -801,6 +807,25 @@ void HookIl2Cpp()
 // ---------------------------------------------------------------------------
 //  entry
 // ---------------------------------------------------------------------------
+static bool IsCommitted(const void* addr, size_t len)
+{
+    BYTE* p   = (BYTE*)addr;
+    BYTE* end = p + len;
+
+    while (p < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)))
+            return false;
+        if (mbi.State != MEM_COMMIT)
+            return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+            return false;
+        p = (BYTE*)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return true;
+}
+
 static void ApplyPatches()
 {
     Config& c = Config::Get();
@@ -812,9 +837,9 @@ static void ApplyPatches()
     {
         BYTE* a = base + pe.rva;
 
-        if (!RegionAllows(a, true))
+        if (!IsCommitted(a, (size_t)pe.len))
         {
-            Log::Info("patch 0x%X: not writable", pe.rva);
+            Log::Info("patch 0x%X: not committed", pe.rva);
             continue;
         }
 
@@ -876,6 +901,8 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
 
 
 
