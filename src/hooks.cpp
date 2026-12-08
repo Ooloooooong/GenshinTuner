@@ -980,7 +980,6 @@ void HookIl2Cpp()
     }
 }
 
-} // namespace
 
 // ---------------------------------------------------------------------------
 //  entry
@@ -1069,6 +1068,11 @@ static void ApplyPatches(bool apply)
 
     g_patchApplied = apply;
 }
+} // namespace
+
+// ---------------------------------------------------------------------------
+//  entry
+// ---------------------------------------------------------------------------
 void Hooks::Init()
 {
     if (Config::Get().patchOnLoad)
@@ -1118,6 +1122,7 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
 
 
 
