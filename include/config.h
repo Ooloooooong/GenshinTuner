@@ -22,6 +22,7 @@ struct Config {
     int   groupSize          = 10;
 
     // ---- memory lock (RVAs relative to the main module) ------------------
+    int              targetFpsRva = 0;      // Application.targetFrameRate (single int)
     std::vector<int> targetFpsOffsets;      // int32 candidates
     int              targetFpsValue = 0;    // 0 = probe only, -1 = unlimited
     std::vector<int> deltaTimeOffsets;      // float candidates

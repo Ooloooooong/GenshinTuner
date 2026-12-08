@@ -95,6 +95,7 @@ unsigned long long g_presentTicks = 0;
 static volatile unsigned long long g_totalPresents = 0;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
+static unsigned long long g_tfpsWrites = 0;
 
 static void ApplyPatches(bool apply);
 static bool IsCommitted(const void* addr, size_t len);
@@ -223,10 +224,17 @@ static void DumpCode(int rva, int before, int after)
     if (start < 0)
         start = 0;
 
-    const int len = before + after;
-    if (!RegionAllows(base + start, false))
+    int len = before + after;
+    if (len <= 0)
+        return;
+    if (len > 128)
+        len = 128;
+
+    // validate the WHOLE range, not just the first page: a cross-page read used
+    // to fault and take the game down with it.
+    if (!IsCommitted(base + start, (size_t)len))
     {
-        Log::Info("code @0x%X: unreadable", start);
+        Log::Info("code @0x%X: unreadable (%d bytes)", start, len);
         return;
     }
 
@@ -327,15 +335,75 @@ static void ScanAllXrefs()
         ScanXrefsFor(off, "deltaTime");
 }
 
+static void LogModules()
+{
+    HMODULE mods[1024] = {};
+    DWORD needed = 0;
+    if (!EnumProcessModulesEx(GetCurrentProcess(), mods, sizeof(mods), &needed, LIST_MODULES_ALL))
+    {
+        Log::Info("LogModules: EnumProcessModulesEx failed %lu", GetLastError());
+        return;
+    }
+
+    const size_t n = needed / sizeof(HMODULE);
+    Log::Info("--- loaded modules (%zu) ---", n);
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        wchar_t path[MAX_PATH] = {};
+        if (!GetModuleFileNameExW(GetCurrentProcess(), mods[i], path, MAX_PATH))
+            continue;
+
+        MODULEINFO mi = {};
+        GetModuleInformation(GetCurrentProcess(), mods[i], &mi, sizeof(mi));
+
+        const wchar_t* base = wcsrchr(path, L'\\');
+        base = base ? base + 1 : path;
+
+        Log::Info("  %p size=0x%X  %ls", mi.lpBaseOfDll, mi.SizeOfImage, base);
+    }
+
+    Log::Info("--- end modules ---");
+}
+
+static HMODULE FindModuleByName(const std::wstring& want)
+{
+    HMODULE h = GetModuleHandleW(want.c_str());
+    if (h)
+        return h;
+
+    HMODULE mods[1024] = {};
+    DWORD needed = 0;
+    if (!EnumProcessModulesEx(GetCurrentProcess(), mods, sizeof(mods), &needed, LIST_MODULES_ALL))
+        return nullptr;
+
+    const size_t n = needed / sizeof(HMODULE);
+    for (size_t i = 0; i < n; ++i)
+    {
+        wchar_t path[MAX_PATH] = {};
+        if (!GetModuleFileNameExW(GetCurrentProcess(), mods[i], path, MAX_PATH))
+            continue;
+
+        const wchar_t* b = wcsrchr(path, L'\\');
+        b = b ? b + 1 : path;
+
+        if (_wcsicmp(b, want.c_str()) == 0)
+            return mods[i];
+    }
+
+    return nullptr;
+}
+
 static void DumpLoadedModule(const std::wstring& name)
 {
     if (name.empty())
         return;
 
-    HMODULE h = GetModuleHandleW(name.c_str());
+    HMODULE h = FindModuleByName(name);
     if (!h)
     {
         Log::Info("dump: module '%ls' not loaded", name.c_str());
+        LogModules();
         return;
     }
 
@@ -667,8 +735,17 @@ static void TickFpsMeter()
         g_fpsLast   = double(g_fpsFrames) / dt;
         g_fpsFrames = 0;
         g_fpsWindow = now;
-        Log::Info("loop fps = %.2f  (presented=%d, throttle=%d)",
-                  g_fpsLast, g_presentCounter, Config::Get().renderEveryNFrames);
+
+        Config& c = Config::Get();
+        BYTE* base = ModBase();
+        int tfps = -12345, cache = -12345;
+        if (base && c.targetFpsRva > 0 && IsCommitted(base + c.targetFpsRva, 4))
+            tfps = *(int*)(base + c.targetFpsRva);
+        if (base && IsCommitted(base + 0x586E3BC, 4))
+            cache = *(int*)(base + 0x586E3BC);
+
+        Log::Info("loop fps = %.2f  (presented=%d, throttle=%d, tfps=%d, cache=%d)",
+                  g_fpsLast, g_presentCounter, c.renderEveryNFrames, tfps, cache);
     }
 }
 
@@ -692,6 +769,28 @@ static bool PreFrame(UINT sync, UINT& outSync)
 
     HandleScanHotkeys();
     HandleLiveHotkeys();
+
+    // ---- unlock: Application.targetFrameRate is a plain int in .data -----
+    // 0x55B0764 is the real variable; 0x586E3BC is only the per-frame cache
+    // that the game overwrites 60 times a second, which is why writing the
+    // cache never stuck.
+    if (c.targetFpsRva > 0 && c.targetFpsValue != 0)
+    {
+        int* p = (int*)(ModBase() + c.targetFpsRva);
+        if (IsCommitted(p, sizeof(int)))
+        {
+            const int v = *p;
+            if (v != c.targetFpsValue)
+            {
+                *p = c.targetFpsValue;
+                ++g_tfpsWrites;
+                if (g_tfpsWrites <= 5 || (g_tfpsWrites % 600) == 0)
+                    Log::Info("targetFrameRate RVA 0x%X: %d -> %d (write #%llu)",
+                              c.targetFpsRva, v, c.targetFpsValue,
+                              (unsigned long long)g_tfpsWrites);
+            }
+        }
+    }
 
     if (c.writeEveryFrame)
         ProbeAndLock();
@@ -1127,6 +1226,25 @@ void Hooks::Init()
                   hc.hkPatchOn, hc.hkPatchOff, hc.hkDumpCode);
     }
 
+    Log::Info("module base = %p", (void*)ModBase());
+
+    if (Config::Get().targetFpsRva > 0 && Config::Get().targetFpsValue != 0)
+    {
+        Config& c = Config::Get();
+        int* p = (int*)(ModBase() + c.targetFpsRva);
+        if (IsCommitted(p, sizeof(int)))
+        {
+            const int old = *p;
+            *p = c.targetFpsValue;
+            Log::Info("init: targetFrameRate RVA 0x%X: %d -> %d", c.targetFpsRva, old, c.targetFpsValue);
+        }
+        else
+        {
+            Log::Info("init: targetFrameRate RVA 0x%X not committed (base=%p)",
+                      c.targetFpsRva, (void*)ModBase());
+        }
+    }
+
     if (Config::Get().patchOnLoad)
         ApplyPatches(true);
 
@@ -1176,6 +1294,7 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
 
 
 

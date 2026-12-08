@@ -149,6 +149,7 @@ void Config::Load()
     c.fixedDeltaTime     = ReadFloat(L"FixedDeltaTime", 0.001499f);
     c.groupSize          = ReadInt(L"GroupSize", 10);
 
+    c.targetFpsRva = ReadInt(L"TargetFpsRva", 0);
     ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);
     c.targetFpsValue = ReadInt(L"TargetFpsValue", 0);
 
