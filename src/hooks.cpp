@@ -374,12 +374,44 @@ static void DumpLoadedModule(const std::wstring& name)
     Log::Info("dump: %ls -> %ls (%u bytes, base=%p)", name.c_str(), out.c_str(), size, h);
 }
 
+static BOOL CALLBACK EnumWindowsProc(HWND h, LPARAM)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId())
+        return TRUE;
+
+    wchar_t cls[128] = {};
+    wchar_t title[256] = {};
+    GetClassNameW(h, cls, 128);
+    GetWindowTextW(h, title, 256);
+
+    RECT r = {};
+    GetWindowRect(h, &r);
+
+    Log::Info("window hwnd=%p visible=%d rect=%d,%d,%dx%d class='%ls' title='%ls'",
+              h, IsWindowVisible(h) ? 1 : 0,
+              r.left, r.top, r.right - r.left, r.bottom - r.top,
+              cls, title);
+    return TRUE;
+}
+
+static void DumpWindows()
+{
+    Log::Info("--- top-level windows of this process ---");
+    EnumWindows(EnumWindowsProc, 0);
+    Log::Info("--- end windows ---");
+}
+
 static DWORD WINAPI HeartbeatThread(LPVOID)
 {
     for (int i = 1; i <= 120; ++i)
     {
         Sleep(5000);
         Log::Info("alive t=%ds presents=%llu", i * 5, (unsigned long long)g_totalPresents);
+
+        if (i == 6 || i == 12 || i == 24)
+            DumpWindows();
     }
     return 0;
 }
@@ -1045,6 +1077,8 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
 
 
 
