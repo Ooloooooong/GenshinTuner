@@ -96,6 +96,8 @@ static volatile unsigned long long g_totalPresents = 0;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 
+static void ApplyPatches(bool apply);
+
 // fps meter (counts loop iterations, i.e. logic frames)
 static unsigned long long g_fpsFrames = 0;
 static double g_fpsWindow = 0.0;
@@ -478,6 +480,16 @@ static void HandleLiveHotkeys()
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         (GetAsyncKeyState(VK_MENU) & 0x8000))
     {
+        if (GetAsyncKeyState(VK_F5) & 1)
+        {
+            Log::Info("Ctrl+Alt+F5: apply patches");
+            ApplyPatches(true);
+        }
+        if (GetAsyncKeyState(VK_F6) & 1)
+        {
+            Log::Info("Ctrl+Alt+F6: restore patches");
+            ApplyPatches(false);
+        }
         if (GetAsyncKeyState(VK_F1) & 1) { g_overrideFps = -1;  Log::Info("override -> -1 (unlimited)"); }
         if (GetAsyncKeyState(VK_F2) & 1) { g_overrideFps = 120; Log::Info("override -> 120"); }
         if (GetAsyncKeyState(VK_F3) & 1) { g_overrideFps = 240; Log::Info("override -> 240"); }
@@ -992,15 +1004,22 @@ static bool IsCommitted(const void* addr, size_t len)
     return true;
 }
 
-static void ApplyPatches()
+static std::vector<std::vector<BYTE>> g_patchOrig;
+static bool g_patchApplied = false;
+
+static void ApplyPatches(bool apply)
 {
     Config& c = Config::Get();
     BYTE* base = ModBase();
     if (!base)
         return;
 
-    for (const PatchEntry& pe : c.patches)
+    if (g_patchOrig.size() != c.patches.size())
+        g_patchOrig.assign(c.patches.size(), {});
+
+    for (size_t i = 0; i < c.patches.size(); ++i)
     {
+        const PatchEntry& pe = c.patches[i];
         BYTE* a = base + pe.rva;
 
         if (!IsCommitted(a, (size_t)pe.len))
@@ -1009,10 +1028,10 @@ static void ApplyPatches()
             continue;
         }
 
-        char before[128] = {};
+        char before[160] = {};
         int  n = 0;
-        for (int i = 0; i < pe.len && i < 16; ++i)
-            n += sprintf_s(before + n, sizeof(before) - n, "%02X ", a[i]);
+        for (int k = 0; k < pe.len && k < 16; ++k)
+            n += sprintf_s(before + n, sizeof(before) - n, "%02X ", a[k]);
 
         DWORD old = 0;
         if (!VirtualProtect(a, (SIZE_T)pe.len, PAGE_EXECUTE_READWRITE, &old))
@@ -1021,17 +1040,39 @@ static void ApplyPatches()
             continue;
         }
 
-        memset(a, 0x90, (size_t)pe.len);
+        if (apply)
+        {
+            if (g_patchOrig[i].empty())
+                g_patchOrig[i].assign(a, a + pe.len);
+
+            if (pe.bytes.empty())
+                memset(a, 0x90, (size_t)pe.len);
+            else
+            {
+                const size_t m = pe.bytes.size() < (size_t)pe.len ? pe.bytes.size() : (size_t)pe.len;
+                memcpy(a, pe.bytes.data(), m);
+                if (m < (size_t)pe.len)
+                    memset(a + m, 0x90, (size_t)pe.len - m);
+            }
+            Log::Info("patch APPLY 0x%X len=%d  was: %s", pe.rva, pe.len, before);
+        }
+        else
+        {
+            if (!g_patchOrig[i].empty())
+                memcpy(a, g_patchOrig[i].data(), (size_t)pe.len);
+            Log::Info("patch RESTORE 0x%X len=%d", pe.rva, pe.len);
+        }
+
         VirtualProtect(a, (SIZE_T)pe.len, old, &old);
         FlushInstructionCache(GetCurrentProcess(), a, (SIZE_T)pe.len);
-
-        Log::Info("patch NOP 0x%X len=%d  was: %s", pe.rva, pe.len, before);
     }
-}
 
+    g_patchApplied = apply;
+}
 void Hooks::Init()
 {
-    ApplyPatches();
+    if (Config::Get().patchOnLoad)
+        ApplyPatches(true);
 
     if (Config::Get().dumpOnly)
     {
@@ -1077,6 +1118,9 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
+
 
 
 

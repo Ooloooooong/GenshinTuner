@@ -110,8 +110,30 @@ static void ReadPatchList(const wchar_t* section, std::vector<PatchEntry>& out)
             }
         }
 
+        std::vector<BYTE> bytes;
+        if (*p == L':')
+        {
+            ++p;
+            while (*p && *p != L',' && *p != L';')
+            {
+                int hi = -1, lo = -1;
+                auto hexv = [](wchar_t ch) -> int {
+                    if (ch >= L'0' && ch <= L'9') return ch - L'0';
+                    if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+                    if (ch >= L'A' && ch <= L'F') return ch - L'A' + 10;
+                    return -1;
+                };
+                hi = hexv(*p);
+                if (hi < 0) { ++p; continue; }
+                ++p;
+                if (*p) { lo = hexv(*p); if (lo >= 0) ++p; else lo = 0; }
+                bytes.push_back((BYTE)((hi << 4) | lo));
+                while (*p == L' ') ++p;
+            }
+        }
+
         if (rva > 0 && len > 0 && len <= 32)
-            out.push_back({ (int)rva, len });
+            out.push_back({ (int)rva, len, bytes });
     }
 }
 
@@ -141,6 +163,7 @@ void Config::Load()
 
     c.dumpModule = ReadString(L"DumpModule", L"");
     c.dumpOnly   = ReadBool(L"DumpOnly", false);
+    c.patchOnLoad = ReadBool(L"PatchOnLoad", false);
 
     if (c.fixedDeltaTime <= 0.0f)  c.fixedDeltaTime = 0.001499f;
     if (c.groupSize <= 0)          c.groupSize = 1;
@@ -149,6 +172,7 @@ void Config::Load()
     if (c.probeInterval < 0)       c.probeInterval = 0;
     if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
+
 
 
 

@@ -5,8 +5,9 @@
 #include <vector>
 
 struct PatchEntry {
-    int rva = 0;   // RVA inside the main module
-    int len = 0;   // bytes to NOP
+    int rva = 0;                    // RVA inside the main module
+    int len = 0;                    // bytes to overwrite
+    std::vector<BYTE> bytes;        // empty = fill with 0x90
 };
 
 struct Config {
@@ -32,6 +33,7 @@ struct Config {
     std::vector<PatchEntry> patches;        // NOP these code ranges at load
     std::wstring            dumpModule;     // dump this loaded module's image
     bool                    dumpOnly = false; // no hooks, only dump
+    bool                    patchOnLoad = false;
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;
@@ -41,4 +43,5 @@ struct Config {
 };
 
 extern wchar_t g_iniPath[MAX_PATH];
+
 
