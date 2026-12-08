@@ -90,6 +90,11 @@ unsigned long long g_presentTicks = 0;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 
+// fps meter (counts loop iterations, i.e. logic frames)
+static unsigned long long g_fpsFrames = 0;
+static double g_fpsWindow = 0.0;
+static double g_fpsLast   = 0.0;
+
 // ---------------------------------------------------------------------------
 //  scanner (Ctrl+F8 / Ctrl+F9)
 // ---------------------------------------------------------------------------
@@ -168,6 +173,123 @@ static void PrintMatches(const char* tag,
     Log::Info("%s matches: %zu", tag, n);
 }
 
+// ---------------------------------------------------------------------------
+//  xref scanner: find code that touches a given data RVA
+// ---------------------------------------------------------------------------
+struct XrefPat {
+    const char* name;
+    BYTE        pre[3];
+    int         preLen;
+    int         insnLen;
+    int         dispOff;
+    BYTE        exactModrm;   // 0 => any reg (modrm&0xC7==0x05), else exact byte
+};
+
+static const XrefPat kXrefPats[] = {
+    { "movss  xmm, [rip+d]", { 0xF3, 0x0F, 0x10 }, 3, 8,  4, 0x00  },
+    { "movss  [rip+d], xmm", { 0xF3, 0x0F, 0x11 }, 3, 8,  4, 0x00  },
+    { "movsd  xmm, [rip+d]", { 0xF2, 0x0F, 0x10 }, 3, 8,  4, 0x00  },
+    { "movsd  [rip+d], xmm", { 0xF2, 0x0F, 0x11 }, 3, 8,  4, 0x00  },
+    { "mov    r32, [rip+d]", { 0x8B, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "mov    [rip+d], r32", { 0x89, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "cmp    r32, [rip+d]", { 0x3B, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "cmp    [rip+d], r32", { 0x39, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "add    r32, [rip+d]", { 0x03, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "sub    r32, [rip+d]", { 0x2B, 0x00, 0x00 }, 1, 6,  2, 0x00  },
+    { "mov    [rip+d], imm", { 0xC7, 0x00, 0x00 }, 1, 10, 2, 0x05  },
+    { "cmp    [rip+d], imm8",  { 0x83, 0x00, 0x00 }, 1, 7,  2, 0x3D  },
+    { "cmp    [rip+d], imm32", { 0x81, 0x00, 0x00 }, 1, 10, 2, 0x3D  },
+    { "lea    r64, [rip+d]",  { 0x48, 0x8D, 0x00 }, 2, 7,  3, 0x00  },
+    { "mov    r64, [rip+d]",  { 0x48, 0x8B, 0x00 }, 2, 7,  3, 0x00  },
+    { "mov    [rip+d], r64",  { 0x48, 0x89, 0x00 }, 2, 7,  3, 0x00  },
+};
+
+static int ScanXrefsFor(int rva, const char* label)
+{
+    if (rva <= 0)
+        return 0;
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    MODULEINFO mi = {};
+    if (!GetModuleInformation(GetCurrentProcess(), exe, &mi, sizeof(mi)))
+        return 0;
+
+    BYTE* base   = (BYTE*)mi.lpBaseOfDll;
+    BYTE* target = base + rva;
+    int   found  = 0;
+
+    Log::Info("xref scan for %s RVA 0x%X (%p)", label, rva, target);
+
+    for (BYTE* p = base; p < base + mi.SizeOfImage; )
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)))
+            break;
+
+        BYTE* s = (BYTE*)mbi.BaseAddress;
+        BYTE* e = s + mbi.RegionSize;
+
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        {
+            for (BYTE* q = s; q + 10 <= e; ++q)
+            {
+                for (const XrefPat& pt : kXrefPats)
+                {
+                    if (memcmp(q, pt.pre, (size_t)pt.preLen) != 0)
+                        continue;
+
+                    const BYTE modrm = q[pt.preLen];
+                    if (pt.exactModrm != 0)
+                    {
+                        if (modrm != pt.exactModrm)
+                            continue;
+                    }
+                    else
+                    {
+                        if ((modrm & 0xC7) != 0x05)
+                            continue;
+                    }
+
+                    int32_t disp = 0;
+                    memcpy(&disp, q + pt.dispOff, 4);
+
+                    if (q + pt.insnLen + disp == target)
+                    {
+                        Log::Info("  xref %s @ RVA 0x%llX  (%s)",
+                                  label,
+                                  (unsigned long long)(q - base),
+                                  pt.name);
+                        ++found;
+                    }
+                }
+            }
+        }
+
+        p = (BYTE*)mbi.BaseAddress + mbi.RegionSize;
+    }
+
+    Log::Info("xref %s: %d hits", label, found);
+    return found;
+}
+
+static void ScanAllXrefs()
+{
+    Config& c = Config::Get();
+    for (int off : c.targetFpsOffsets)
+        ScanXrefsFor(off, "targetFps");
+    for (int off : c.deltaTimeOffsets)
+        ScanXrefsFor(off, "deltaTime");
+}
+
+static DWORD WINAPI AutoScanThread(LPVOID)
+{
+    Sleep(6000);
+    Log::Info("auto xref scan");
+    ScanAllXrefs();
+    return 0;
+}
+
 static void HandleScanHotkeys()
 {
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -187,6 +309,13 @@ static void HandleScanHotkeys()
         PrintMatches("INT", g_int60, g_int30);
         PrintMatches("FLOAT", g_float60, g_float30);
         Log::Info("Ctrl+F9: intersection done");
+    }
+
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F6) & 1))
+    {
+        Log::Info("Ctrl+F6: xref scan");
+        ScanAllXrefs();
     }
 }
 
@@ -208,9 +337,10 @@ static void HandleLiveHotkeys()
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         (GetAsyncKeyState(VK_F10) & 1))
     {
-        Log::Info("Ctrl+F10: dump candidate values");
+        Log::Info("Ctrl+F10: dump candidate values (loop fps=%.2f)", g_fpsLast);
         Config& c = Config::Get();
         BYTE* base = ModBase();
+        if (!base) return;
         for (int off : c.targetFpsOffsets)
         {
             if (off <= 0 || !RegionAllows(base + off, false)) continue;
@@ -227,6 +357,9 @@ static void HandleLiveHotkeys()
 // ---------------------------------------------------------------------------
 //  probe + lock
 // ---------------------------------------------------------------------------
+static std::vector<int>   g_lastInt;
+static std::vector<float> g_lastFloat;
+
 static void ProbeAndLock()
 {
     Config& c = Config::Get();
@@ -236,39 +369,88 @@ static void ProbeAndLock()
 
     ++g_presentTicks;
 
+    if (g_lastInt.size() != c.targetFpsOffsets.size())
+        g_lastInt.assign(c.targetFpsOffsets.size(), INT_MIN);
+    if (g_lastFloat.size() != c.deltaTimeOffsets.size())
+        g_lastFloat.assign(c.deltaTimeOffsets.size(), -1.0f);
+
     const bool logNow = c.probeInterval > 0 &&
                         (g_presentTicks % (unsigned long long)c.probeInterval) == 0;
 
     const int wantFps = (g_overrideFps == INT_MIN) ? c.targetFpsValue : g_overrideFps;
 
-    for (int off : c.targetFpsOffsets)
+    for (size_t i = 0; i < c.targetFpsOffsets.size(); ++i)
     {
+        const int off = c.targetFpsOffsets[i];
         if (off <= 0) continue;
         BYTE* p = base + off;
 
         if (!RegionAllows(p, wantFps != 0))
             continue;
 
-        if (logNow)
-            Log::Info("probe int   RVA 0x%X = %d", off, *(int*)p);
+        const int v = *(int*)p;
 
-        if (wantFps != 0 && *(int*)p != wantFps)
+        if (v != g_lastInt[i])
+        {
+            if (g_lastInt[i] != INT_MIN)
+                Log::Info("CHANGE int   RVA 0x%X : %d -> %d", off, g_lastInt[i], v);
+            g_lastInt[i] = v;
+        }
+        else if (logNow)
+        {
+            Log::Info("probe int   RVA 0x%X = %d", off, v);
+        }
+
+        if (wantFps != 0 && v != wantFps)
             *(int*)p = wantFps;
     }
 
-    for (int off : c.deltaTimeOffsets)
+    for (size_t i = 0; i < c.deltaTimeOffsets.size(); ++i)
     {
+        const int off = c.deltaTimeOffsets[i];
         if (off <= 0) continue;
         BYTE* p = base + off;
 
         if (!RegionAllows(p, c.deltaTimeValue > 0.0f))
             continue;
 
-        if (logNow)
-            Log::Info("probe float RVA 0x%X = %.6f", off, *(float*)p);
+        const float v = *(float*)p;
 
-        if (c.deltaTimeValue > 0.0f && *(float*)p != c.deltaTimeValue)
+        if (c.deltaTimeValue <= 0.0f && fabsf(v - g_lastFloat[i]) > 0.0002f)
+        {
+            if (g_lastFloat[i] >= 0.0f)
+                Log::Info("CHANGE float RVA 0x%X : %.6f -> %.6f", off, g_lastFloat[i], v);
+            g_lastFloat[i] = v;
+        }
+        else if (logNow)
+        {
+            Log::Info("probe float RVA 0x%X = %.6f", off, v);
+        }
+
+        if (c.deltaTimeValue > 0.0f && v != c.deltaTimeValue)
             *(float*)p = c.deltaTimeValue;
+    }
+}
+
+static void TickFpsMeter()
+{
+    const double now = NowSeconds();
+    if (g_fpsWindow <= 0.0)
+    {
+        g_fpsWindow = now;
+        g_fpsFrames = 0;
+        return;
+    }
+
+    ++g_fpsFrames;
+    const double dt = now - g_fpsWindow;
+    if (dt >= 2.0)
+    {
+        g_fpsLast   = double(g_fpsFrames) / dt;
+        g_fpsFrames = 0;
+        g_fpsWindow = now;
+        Log::Info("loop fps = %.2f  (presented=%d, throttle=%d)",
+                  g_fpsLast, g_presentCounter, Config::Get().renderEveryNFrames);
     }
 }
 
@@ -281,6 +463,8 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 
     if (c.writeEveryFrame)
         ProbeAndLock();
+
+    TickFpsMeter();
 
     if (!g_origPresent)
         return E_FAIL;
@@ -515,7 +699,7 @@ HMODULE FindIl2CppModule()
 void HookIl2Cpp()
 {
     HMODULE mod = nullptr;
-    for (int i = 0; i < 50 && !mod; ++i) {
+    for (int i = 0; i < 30 && !mod; ++i) {
         mod = FindIl2CppModule();
         if (!mod)
             Sleep(100);
@@ -609,4 +793,11 @@ void Hooks::Init()
 
     HookPresentGlobally();
     HookIl2Cpp();
+
+    // one-shot xref scan once the game world is up
+    CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
+
+
