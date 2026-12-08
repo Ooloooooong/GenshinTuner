@@ -170,6 +170,8 @@ void Config::Load()
     c.hkPatchOn   = ReadInt(L"HotkeyPatchOn", 0x76);
     c.hkPatchOff  = ReadInt(L"HotkeyPatchOff", 0x77);
     c.hkDumpCode  = ReadInt(L"HotkeyDumpCode", 0x78);
+    c.hkThrottle  = ReadInt(L"HotkeyThrottle", 0x75);
+    c.hkFrameLimit = ReadInt(L"HotkeyFrameLimit", 0x76);
 
     ReadHexList(L"DumpCodeRvas", c.dumpCodeRvas);
 

@@ -41,6 +41,8 @@ struct Config {
     int                     hkPatchOn  = 0x76;  // F7
     int                     hkPatchOff = 0x77;  // F8
     int                     hkDumpCode = 0x78;  // F9
+    int                     hkThrottle = 0x75;  // F6  renderEveryN cycle
+    int                     hkFrameLimit = 0x76;// F7  frameLimitFps cycle
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;

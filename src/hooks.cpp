@@ -97,6 +97,10 @@ static volatile unsigned long long g_totalPresents = 0;
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 static unsigned long long g_tfpsWrites = 0;
 
+// runtime overrides for the two knobs the video cares about
+static int g_rtFrameLimit   = INT_MIN;   // INT_MIN = use config
+static int g_rtRenderEveryN = INT_MIN;   // INT_MIN = use config
+
 static void ApplyPatches(bool apply);
 static bool IsCommitted(const void* addr, size_t len);
 
@@ -576,6 +580,31 @@ static void HandleScanHotkeys()
 {
     Config& c = Config::Get();
 
+    // F6: cycle render throttle 1 -> 5 -> 10 -> 20
+    if (c.hkThrottle && (GetAsyncKeyState(c.hkThrottle) & 1))
+    {
+        int v = (g_rtRenderEveryN == INT_MIN) ? c.renderEveryNFrames : g_rtRenderEveryN;
+        if (v < 5)       v = 5;
+        else if (v < 10) v = 10;
+        else if (v < 20) v = 20;
+        else             v = 1;
+        g_rtRenderEveryN = v;
+        Log::Info("hotkey: renderEveryN -> %d (1 render per %d logic frames)", v, v);
+    }
+
+    // F7: cycle logic frame limit 0 -> 120 -> 240 -> 667
+    if (c.hkFrameLimit && (GetAsyncKeyState(c.hkFrameLimit) & 1))
+    {
+        int v = (g_rtFrameLimit == INT_MIN) ? c.frameLimitFps : g_rtFrameLimit;
+        if (v < 120)      v = 120;
+        else if (v < 240) v = 240;
+        else if (v < 667) v = 667;
+        else              v = 0;
+        g_rtFrameLimit = v;
+        Log::Info("hotkey: frameLimitFps -> %d (%.3f ms per logic frame)",
+                  v, v > 0 ? 1000.0 / v : 0.0);
+    }
+
     // single keys, no modifiers: F7 / F8 / F9 / F10
     if (GetAsyncKeyState(c.hkPatchOn) & 1)
     {
@@ -760,8 +789,10 @@ static void TickFpsMeter()
         if (base && IsCommitted(base + 0x586E3BC, 4))
             cache = *(int*)(base + 0x586E3BC);
 
-        Log::Info("loop fps = %.2f  (presented=%d, throttle=%d, tfps=%d, cache=%d)",
-                  g_fpsLast, g_presentCounter, c.renderEveryNFrames, tfps, cache);
+        const int every = (g_rtRenderEveryN == INT_MIN) ? c.renderEveryNFrames : g_rtRenderEveryN;
+        const int lim   = (g_rtFrameLimit == INT_MIN) ? c.frameLimitFps : g_rtFrameLimit;
+        Log::Info("loop fps = %.2f  (presents=%llu, limit=%d, throttle=%d, tfps=%d, cache=%d)",
+                  g_fpsLast, (unsigned long long)g_totalPresents, lim, every, tfps, cache);
     }
 }
 
@@ -816,10 +847,13 @@ static bool PreFrame(UINT sync, UINT& outSync)
         return true;
 
     // ---- our own frame limiter -------------------------------------------
+    const int effLimit = (g_rtFrameLimit == INT_MIN) ? c.frameLimitFps : g_rtFrameLimit;
+    const int effEvery = (g_rtRenderEveryN == INT_MIN) ? c.renderEveryNFrames : g_rtRenderEveryN;
+
     static double nextFrame = 0.0;
-    if (c.frameLimitFps > 0)
+    if (effLimit > 0)
     {
-        const double period = 1.0 / (double)c.frameLimitFps;
+        const double period = 1.0 / (double)effLimit;
         const double now    = NowSeconds();
 
         if (nextFrame <= 0.0 || nextFrame < now - 0.25)
@@ -847,8 +881,8 @@ static bool PreFrame(UINT sync, UINT& outSync)
 
     // ---- render throttle --------------------------------------------------
     bool doPresent = true;
-    if (c.renderEveryNFrames > 1)
-        doPresent = (++g_presentCounter % c.renderEveryNFrames) == 0;
+    if (effEvery > 1)
+        doPresent = (++g_presentCounter % effEvery) == 0;
 
     outSync = c.disableVSync ? 0 : sync;
     return doPresent;
