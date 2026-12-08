@@ -9,6 +9,7 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <psapi.h>
@@ -204,6 +205,35 @@ static const XrefPat kXrefPats[] = {
     { "mov    [rip+d], r64",  { 0x48, 0x89, 0x00 }, 2, 7,  3, 0x00  },
 };
 
+static void DumpCode(int rva, int before, int after)
+{
+    BYTE* base = ModBase();
+    if (!base || rva <= 0)
+        return;
+
+    int start = rva - before;
+    if (start < 0)
+        start = 0;
+
+    const int len = before + after;
+    if (!RegionAllows(base + start, false))
+    {
+        Log::Info("code @0x%X: unreadable", start);
+        return;
+    }
+
+    Log::Info("code @0x%X:", start);
+    for (int i = 0; i < len; i += 16)
+    {
+        char line[160] = {};
+        int  n = 0;
+        n += sprintf_s(line + n, sizeof(line) - n, "  %08X  ", start + i);
+        for (int j = 0; j < 16 && i + j < len; ++j)
+            n += sprintf_s(line + n, sizeof(line) - n, "%02X ", base[start + i + j]);
+        Log::Info("%s", line);
+    }
+}
+
 static int ScanXrefsFor(int rva, const char* label)
 {
     if (rva <= 0)
@@ -260,6 +290,7 @@ static int ScanXrefsFor(int rva, const char* label)
                                   label,
                                   (unsigned long long)(q - base),
                                   pt.name);
+                        DumpCode((int)(q - base), 24, 40);
                         ++found;
                     }
                 }
@@ -321,6 +352,15 @@ static void HandleScanHotkeys()
 
 static void HandleLiveHotkeys()
 {
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_MENU) & 0x8000))
+    {
+        if (GetAsyncKeyState(VK_F1) & 1) { g_overrideFps = -1;  Log::Info("override -> -1 (unlimited)"); }
+        if (GetAsyncKeyState(VK_F2) & 1) { g_overrideFps = 120; Log::Info("override -> 120"); }
+        if (GetAsyncKeyState(VK_F3) & 1) { g_overrideFps = 240; Log::Info("override -> 240"); }
+        if (GetAsyncKeyState(VK_F4) & 1) { g_overrideFps = 0;   Log::Info("override -> 0 (off)"); }
+    }
+
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
         (GetAsyncKeyState(VK_F7) & 1))
     {
@@ -797,6 +837,7 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
 
 
 
