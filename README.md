@@ -143,3 +143,67 @@ DisableVSync=1
 - 原神带 `mhyprot2` 反作弊，DLL 注入 + inline hook 属于它会关注的行为，有封号风险。视频简介里的“危险操作”指的就是这一类。
 - 这是技术演示/研究代码，不是稳定产品；游戏更新后 IL2CPP 布局、导出表、渲染路径都可能变。
 - 只在离线/测试环境验证，不要在主账号上跑。
+
+---
+
+## GitHub Actions 云端编译
+
+仓库自带 `.github/workflows/build.yml`，推送到 GitHub 后自动在 `windows-latest` 上编译，不需要本地装 VS。
+
+### 1. 新建仓库
+
+打开 https://github.com/new ：
+
+- Repository name：`GenshinTuner`
+- 选 **Public**（Actions 对公开仓库免费且不限分钟）
+- **不要**勾选 "Add a README file"
+- Create repository
+
+### 2. 推送
+
+```powershell
+cd E:\16666\GenshinTuner
+git branch -M main
+git remote add origin https://github.com/<你的用户名>/GenshinTuner.git
+git push -u origin main
+```
+
+Windows 上 git 一般带 Credential Manager，push 时会弹 GitHub 登录窗口；也可以用 PAT：
+
+```powershell
+git remote set-url origin https://<用户名>:<TOKEN>@github.com/<用户名>/GenshinTuner.git
+```
+
+### 3. 等编译
+
+- push 后自动触发 `Build`
+- 也可以在仓库 **Actions** → **Build** → **Run workflow** 手动触发
+- 大约 2–4 分钟，绿色对勾即成功
+
+### 4. 下载产物
+
+Actions → 最新一次 run → 页面底部 **Artifacts** → `GenshinTuner.zip`
+
+解压后：
+
+```
+version.dll
+GenshinTuner.ini
+README.md
+```
+
+把 `version.dll` 和 `GenshinTuner.ini` 放进游戏根目录（和 `GenshinImpact.exe` 同级）。
+
+### 5. 编译失败排查
+
+| 失败步骤 | 常见原因 | 处理 |
+|---|---|---|
+| Configure | CMake 生成器名不对 | windows-latest 已预装 VS 2022，保持 `Visual Studio 17 2022` |
+| Configure | MinHook FetchContent 拉取失败 | 把 MinHook 作为 submodule 或 vendored 目录提交 |
+| Build | 源码报错 | 看日志里的文件名和行号，直接改 |
+| Upload | 找不到 `build/Release/version.dll` | 确认 `OUTPUT_NAME "version"` 和 `PREFIX ""` 没被改 |
+
+### 6. 不想用 git 命令行
+
+用 **GitHub Desktop**：Add local repository → 选 `E:\16666\GenshinTuner` → Publish repository。  
+不建议网页拖拽上传，浏览器会忽略 `.github` 这种隐藏目录，workflow 会丢。
