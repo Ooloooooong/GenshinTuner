@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <string>
 #include <vector>
 
 struct PatchEntry {
@@ -29,6 +30,8 @@ struct Config {
 
     // ---- code patches -----------------------------------------------------
     std::vector<PatchEntry> patches;        // NOP these code ranges at load
+    std::wstring            dumpModule;     // dump this loaded module's image
+    bool                    dumpOnly = false; // no hooks, only dump
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;
@@ -38,3 +41,4 @@ struct Config {
 };
 
 extern wchar_t g_iniPath[MAX_PATH];
+

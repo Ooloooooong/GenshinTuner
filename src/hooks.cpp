@@ -5,12 +5,14 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <MinHook.h>
 
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <psapi.h>
 #include <intrin.h>
@@ -80,9 +82,11 @@ static bool RegionAllows(void* addr, bool needWrite)
 // ---------------------------------------------------------------------------
 //  Present hook plumbing
 // ---------------------------------------------------------------------------
-using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using PresentFn  = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 
-PresentFn g_origPresent = nullptr;
+PresentFn  g_origPresent  = nullptr;
+Present1Fn g_origPresent1 = nullptr;
 
 int    g_frameInGroup   = 0;
 double g_groupStart     = 0.0;
@@ -319,11 +323,74 @@ static void ScanAllXrefs()
         ScanXrefsFor(off, "deltaTime");
 }
 
+static void DumpLoadedModule(const std::wstring& name)
+{
+    if (name.empty())
+        return;
+
+    HMODULE h = GetModuleHandleW(name.c_str());
+    if (!h)
+    {
+        Log::Info("dump: module '%ls' not loaded", name.c_str());
+        return;
+    }
+
+    auto dos = (IMAGE_DOS_HEADER*)h;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+    {
+        Log::Info("dump: bad DOS header");
+        return;
+    }
+
+    auto nt = (IMAGE_NT_HEADERS*)((BYTE*)h + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+    {
+        Log::Info("dump: bad NT header");
+        return;
+    }
+
+    const DWORD size = nt->OptionalHeader.SizeOfImage;
+
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash)
+        slash[1] = L'\0';
+
+    std::wstring out = std::wstring(exe) + name + L".dump.bin";
+
+    FILE* f = nullptr;
+    _wfopen_s(&f, out.c_str(), L"wb");
+    if (!f)
+    {
+        Log::Info("dump: cannot open output file");
+        return;
+    }
+
+    fwrite(h, 1, size, f);
+    fclose(f);
+
+    Log::Info("dump: %ls -> %ls (%u bytes, base=%p)", name.c_str(), out.c_str(), size, h);
+}
+
+static DWORD WINAPI DumpOnlyThread(LPVOID)
+{
+    for (int i = 0; i < 6; ++i)
+    {
+        Sleep(10000);
+        DumpLoadedModule(Config::Get().dumpModule);
+    }
+    return 0;
+}
+
 static DWORD WINAPI AutoScanThread(LPVOID)
 {
     Sleep(6000);
     Log::Info("auto xref scan");
     ScanAllXrefs();
+
+    Sleep(4000);
+    DumpLoadedModule(Config::Get().dumpModule);
     return 0;
 }
 
@@ -346,6 +413,13 @@ static void HandleScanHotkeys()
         PrintMatches("INT", g_int60, g_int30);
         PrintMatches("FLOAT", g_float60, g_float30);
         Log::Info("Ctrl+F9: intersection done");
+    }
+
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F5) & 1))
+    {
+        Log::Info("Ctrl+F5: module dump");
+        DumpLoadedModule(Config::Get().dumpModule);
     }
 
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
@@ -500,9 +574,18 @@ static void TickFpsMeter()
     }
 }
 
-HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
+static bool g_firstPresent = false;
+
+// shared per-frame work; returns false when this frame must not be presented
+static bool PreFrame(UINT sync, UINT& outSync)
 {
     Config& c = Config::Get();
+
+    if (!g_firstPresent)
+    {
+        g_firstPresent = true;
+        Log::Info("first Present call (sync=%u)", sync);
+    }
 
     HandleScanHotkeys();
     HandleLiveHotkeys();
@@ -512,11 +595,10 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 
     TickFpsMeter();
 
-    if (!g_origPresent)
-        return E_FAIL;
+    outSync = sync;
 
     if (!c.enabled)
-        return g_origPresent(sc, sync, flags);
+        return true;
 
     // ---- our own frame limiter -------------------------------------------
     static double nextFrame = 0.0;
@@ -553,13 +635,34 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     if (c.renderEveryNFrames > 1)
         doPresent = (++g_presentCounter % c.renderEveryNFrames) == 0;
 
-    if (!doPresent)
-        return S_OK;
-
-    const UINT finalSync = c.disableVSync ? 0 : sync;
-    return g_origPresent(sc, finalSync, flags);
+    outSync = c.disableVSync ? 0 : sync;
+    return doPresent;
 }
 
+HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
+{
+    if (!g_origPresent)
+        return E_FAIL;
+
+    UINT s = sync;
+    if (!PreFrame(sync, s))
+        return S_OK;
+
+    return g_origPresent(sc, s, flags);
+}
+
+HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
+                             const DXGI_PRESENT_PARAMETERS* pp)
+{
+    if (!g_origPresent1)
+        return E_FAIL;
+
+    UINT s = sync;
+    if (!PreFrame(sync, s))
+        return S_OK;
+
+    return g_origPresent1(sc, s, flags, pp);
+}
 // ---------------------------------------------------------------------------
 //  D3D11 device / swapchain creation
 // ---------------------------------------------------------------------------
@@ -571,22 +674,47 @@ using CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
 
 CreateDeviceAndSwapChainFn g_origCreateDeviceAndSwapChain = nullptr;
 
-void HookSwapChain(IDXGISwapChain* sc)
+static void InstallPresentHooks(void** vtbl, const char* tag)
 {
-    if (!sc || g_origPresent)
+    if (!vtbl)
         return;
 
-    void** vtbl        = *(void***)sc;
-    void*  presentAddr = vtbl[8];   // IDXGISwapChain::Present
+    void* presentAddr  = vtbl[8];    // IDXGISwapChain::Present
+    void* present1Addr = vtbl[22];   // IDXGISwapChain1::Present1
 
-    if (MH_CreateHook(presentAddr, (void*)Hook_Present,
-                      (void**)&g_origPresent) == MH_OK &&
-        MH_EnableHook(presentAddr) == MH_OK) {
-        Log::Info("Present inline-hooked at %p (orig=%p)", presentAddr, g_origPresent);
-    } else {
-        g_origPresent = nullptr;
-        Log::Info("Present hook failed");
+    if (!g_origPresent)
+    {
+        if (MH_CreateHook(presentAddr, (void*)Hook_Present,
+                          (void**)&g_origPresent) == MH_OK &&
+            MH_EnableHook(presentAddr) == MH_OK)
+            Log::Info("%s: Present hooked at %p (orig=%p)", tag, presentAddr, g_origPresent);
+        else
+        {
+            g_origPresent = nullptr;
+            Log::Info("%s: Present hook failed", tag);
+        }
     }
+
+    if (!g_origPresent1 && present1Addr != presentAddr)
+    {
+        if (MH_CreateHook(present1Addr, (void*)Hook_Present1,
+                          (void**)&g_origPresent1) == MH_OK &&
+            MH_EnableHook(present1Addr) == MH_OK)
+            Log::Info("%s: Present1 hooked at %p (orig=%p)", tag, present1Addr, g_origPresent1);
+        else
+        {
+            g_origPresent1 = nullptr;
+            Log::Info("%s: Present1 hook failed", tag);
+        }
+    }
+}
+
+void HookSwapChain(IDXGISwapChain* sc)
+{
+    if (!sc)
+        return;
+
+    InstallPresentHooks(*(void***)sc, "swapchain");
 }
 
 static void HookPresentGlobally()
@@ -639,14 +767,7 @@ static void HookPresentGlobally()
     }
 
     if (sc) {
-        void** vtbl        = *(void***)sc;
-        void*  presentAddr = vtbl[8];
-        if (!g_origPresent &&
-            MH_CreateHook(presentAddr, (void*)Hook_Present, (void**)&g_origPresent) == MH_OK &&
-            MH_EnableHook(presentAddr) == MH_OK)
-            Log::Info("Present globally hooked at %p (orig=%p)", presentAddr, g_origPresent);
-        else
-            Log::Info("Present global hook failed");
+        InstallPresentHooks(*(void***)sc, "global");
         sc->Release();
     } else {
         Log::Info("HookPresentGlobally: swapchain creation failed 0x%08X", hr);
@@ -867,6 +988,13 @@ void Hooks::Init()
 {
     ApplyPatches();
 
+    if (Config::Get().dumpOnly)
+    {
+        Log::Info("dump-only mode: hooks disabled, dumping module image");
+        CreateThread(nullptr, 0, DumpOnlyThread, nullptr, 0, nullptr);
+        return;
+    }
+
     timeBeginPeriod(1);
 
     if (MH_Initialize() != MH_OK) {
@@ -901,6 +1029,10 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
+
+
 
 
 

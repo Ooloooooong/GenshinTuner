@@ -9,6 +9,13 @@ Config& Config::Get()
     return instance;
 }
 
+static std::wstring ReadString(const wchar_t* section, const wchar_t* def)
+{
+    wchar_t buf[512] = {};
+    GetPrivateProfileStringW(section, L"Value", def, buf, 512, g_iniPath);
+    return std::wstring(buf);
+}
+
 static bool ReadBool(const wchar_t* section, bool def)
 {
     wchar_t buf[64] = {};
@@ -132,6 +139,9 @@ void Config::Load()
 
     ReadPatchList(L"PatchOffsets", c.patches);
 
+    c.dumpModule = ReadString(L"DumpModule", L"");
+    c.dumpOnly   = ReadBool(L"DumpOnly", false);
+
     if (c.fixedDeltaTime <= 0.0f)  c.fixedDeltaTime = 0.001499f;
     if (c.groupSize <= 0)          c.groupSize = 1;
     if (c.renderEveryNFrames <= 0) c.renderEveryNFrames = 1;
@@ -139,4 +149,6 @@ void Config::Load()
     if (c.probeInterval < 0)       c.probeInterval = 0;
     if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
+
+
 
