@@ -954,7 +954,7 @@ static DrawAutoFn             g_oDrawAuto             = nullptr;
 static DrawIndirectFn         g_oDrawIndexedIndirect  = nullptr;
 static DrawIndirectFn         g_oDrawInstancedIndirect = nullptr;
 static DispatchFn             g_oDispatch             = nullptr;
-static DispatchFn             g_oDispatchIndirect     = nullptr;
+static DrawIndirectFn         g_oDispatchIndirect     = nullptr;
 
 void WINAPI Hook_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b)
 {
