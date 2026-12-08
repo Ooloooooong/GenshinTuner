@@ -513,7 +513,8 @@ static DWORD WINAPI FpsWriterThread(LPVOID)
     if (!base)
         return 0;
 
-    Log::Info("fps writer thread: value=%d, %zu offsets", c.targetFpsValue, c.targetFpsOffsets.size());
+    Log::Info("fps writer thread: value=%d, rva=0x%X, %zu legacy offsets",
+              c.targetFpsValue, c.targetFpsRva, c.targetFpsOffsets.size());
 
     int* targets[8] = {};
     size_t n = 0;
@@ -523,19 +524,34 @@ static DWORD WINAPI FpsWriterThread(LPVOID)
             targets[n++] = (int*)(base + off);
     }
 
-    if (n == 0)
+    int* mainTarget = nullptr;
+    if (c.targetFpsRva > 0 && IsCommitted(base + c.targetFpsRva, 4))
+        mainTarget = (int*)(base + c.targetFpsRva);
+
+    if (n == 0 && !mainTarget)
     {
         Log::Info("fps writer thread: no valid targets");
         return 0;
     }
 
     const int v = c.targetFpsValue;
+    unsigned long long ticks = 0;
     for (;;)
     {
+        if (mainTarget && *mainTarget != v)
+        {
+            const int old = *mainTarget;
+            *mainTarget = v;
+            ++ticks;
+            if (ticks <= 5 || (ticks % 5000) == 0)
+                Log::Info("writer: targetFrameRate 0x%X %d -> %d (#%llu)",
+                          c.targetFpsRva, old, v, (unsigned long long)ticks);
+        }
+
         for (size_t i = 0; i < n; ++i)
             *targets[i] = v;
 
-        _mm_pause();
+        Sleep(1);
     }
     return 0;
 }
@@ -762,9 +778,6 @@ static bool PreFrame(UINT sync, UINT& outSync)
     {
         g_firstPresent = true;
         Log::Info("first Present call (sync=%u)", sync);
-
-        if (c.targetFpsThread && c.targetFpsValue != 0)
-            CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
     }
 
     HandleScanHotkeys();
@@ -1257,6 +1270,9 @@ void Hooks::Init()
     }
 
     timeBeginPeriod(1);
+
+    if (Config::Get().targetFpsThread && Config::Get().targetFpsValue != 0)
+        CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
 
     if (MH_Initialize() != MH_OK) {
         Log::Info("MinHook init failed");
