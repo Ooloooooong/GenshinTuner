@@ -1,0 +1,293 @@
+#include "hooks.h"
+#include "config.h"
+#include "log.h"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <MinHook.h>
+
+#include <cmath>
+#include <cstring>
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "winmm.lib")
+
+namespace {
+
+// ---------------------------------------------------------------------------
+//  time
+// ---------------------------------------------------------------------------
+double NowSeconds()
+{
+    static LARGE_INTEGER freq = {};
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return double(c.QuadPart) / double(freq.QuadPart);
+}
+
+// ---------------------------------------------------------------------------
+//  Present hook  (fixed-step pacing + render throttle + vsync off)
+// ---------------------------------------------------------------------------
+using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+
+PresentFn g_origPresent = nullptr;
+
+int    g_frameInGroup   = 0;
+double g_groupStart     = 0.0;
+bool   g_groupInit      = false;
+int    g_presentCounter = 0;
+
+HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
+{
+    Config& c = Config::Get();
+
+    if (!g_origPresent)
+        return E_FAIL;
+
+    if (!c.enabled)
+        return g_origPresent(sc, sync, flags);
+
+    // ---- fixed-step group pacing -----------------------------------------
+    if (!g_groupInit) {
+        g_groupStart = NowSeconds();
+        g_groupInit  = true;
+    }
+
+    ++g_frameInGroup;
+    if (g_frameInGroup >= c.groupSize) {
+        const double target = g_groupStart + double(c.fixedDeltaTime) * c.groupSize;
+        const double now    = NowSeconds();
+        if (now < target) {
+            const DWORD ms = DWORD((target - now) * 1000.0);
+            if (ms > 0)
+                Sleep(ms);
+        }
+        g_groupStart   = target;
+        g_frameInGroup = 0;
+    }
+
+    // ---- render throttle --------------------------------------------------
+    bool doPresent = true;
+    if (c.renderEveryNFrames > 1)
+        doPresent = (++g_presentCounter % c.renderEveryNFrames) == 0;
+
+    if (!doPresent)
+        return S_OK;
+
+    const UINT finalSync = c.disableVSync ? 0 : sync;
+    return g_origPresent(sc, finalSync, flags);
+}
+
+// ---------------------------------------------------------------------------
+//  D3D11 device / swapchain creation
+// ---------------------------------------------------------------------------
+using CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL*, UINT, UINT,
+    const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**,
+    ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+
+CreateDeviceAndSwapChainFn g_origCreateDeviceAndSwapChain = nullptr;
+
+void HookSwapChain(IDXGISwapChain* sc)
+{
+    if (!sc || g_origPresent)
+        return;
+
+    void** vtbl        = *(void***)sc;
+    void*  presentAddr = vtbl[8];   // IDXGISwapChain::Present
+
+    if (MH_CreateHook(presentAddr, (void*)Hook_Present,
+                      (void**)&g_origPresent) == MH_OK &&
+        MH_EnableHook(presentAddr) == MH_OK) {
+        Log::Info("Present inline-hooked at %p (orig=%p)", presentAddr, g_origPresent);
+    } else {
+        g_origPresent = nullptr;
+        Log::Info("Present hook failed");
+    }
+}
+
+HRESULT WINAPI Hook_CreateDeviceAndSwapChain(
+    IDXGIAdapter* adapter, D3D_DRIVER_TYPE driverType, HMODULE software,
+    UINT flags, const D3D_FEATURE_LEVEL* featureLevels, UINT featureLevelCount,
+    UINT sdkVersion, const DXGI_SWAP_CHAIN_DESC* swapDesc,
+    IDXGISwapChain** swapChain, ID3D11Device** device,
+    D3D_FEATURE_LEVEL* featureLevel, ID3D11DeviceContext** context)
+{
+    HRESULT hr = g_origCreateDeviceAndSwapChain(
+        adapter, driverType, software, flags, featureLevels, featureLevelCount,
+        sdkVersion, swapDesc, swapChain, device, featureLevel, context);
+
+    if (SUCCEEDED(hr) && swapChain && *swapChain)
+        HookSwapChain(*swapChain);
+
+    return hr;
+}
+
+// ---------------------------------------------------------------------------
+//  IL2CPP
+// ---------------------------------------------------------------------------
+struct Il2CppMethodInfo {
+    void*       methodPointer;
+    void*       invoker_method;
+    const char* name;
+    void*       klass;
+};
+
+using il2cpp_domain_get_t                 = void*(*)();
+using il2cpp_domain_assembly_open_t       = void*(*)(void*, const char*);
+using il2cpp_assembly_get_image_t         = void*(*)(void*);
+using il2cpp_class_from_name_t            = void*(*)(void*, const char*, const char*);
+using il2cpp_class_get_method_from_name_t = void*(*)(void*, const char*, int);
+
+float (*g_origGetDeltaTime)()          = nullptr;
+void  (*g_origSetTargetFrameRate)(int) = nullptr;
+
+float Hook_GetDeltaTime()
+{
+    Config& c = Config::Get();
+    if (!c.enabled)
+        return g_origGetDeltaTime ? g_origGetDeltaTime() : 0.016f;
+    return c.fixedDeltaTime;
+}
+
+void Hook_SetTargetFrameRate(int)
+{
+    if (g_origSetTargetFrameRate)
+        g_origSetTargetFrameRate(-1);   // -1 = unlimited
+}
+
+bool ReplaceMethod(void* methodInfo, void* newPtr, void** oldPtr)
+{
+    if (!methodInfo)
+        return false;
+
+    auto  mi  = (Il2CppMethodInfo*)methodInfo;
+    DWORD old = 0;
+    if (!VirtualProtect(&mi->methodPointer, sizeof(void*), PAGE_READWRITE, &old))
+        return false;
+
+    if (oldPtr)
+        *oldPtr = mi->methodPointer;
+    mi->methodPointer = newPtr;
+
+    VirtualProtect(&mi->methodPointer, sizeof(void*), old, &old);
+    return true;
+}
+
+HMODULE FindIl2CppModule()
+{
+    const wchar_t* names[] = {
+        L"GameAssembly.dll",
+        L"UnityPlayer.dll",
+        L"UserAssembly.dll",
+    };
+    for (const wchar_t* n : names) {
+        HMODULE h = GetModuleHandleW(n);
+        if (h && GetProcAddress(h, "il2cpp_domain_get"))
+            return h;
+    }
+    return nullptr;
+}
+
+void HookIl2Cpp()
+{
+    HMODULE mod = nullptr;
+    for (int i = 0; i < 150 && !mod; ++i) {
+        mod = FindIl2CppModule();
+        if (!mod)
+            Sleep(100);
+    }
+    if (!mod) {
+        Log::Info("IL2CPP module not found");
+        return;
+    }
+
+    auto domain_get         = (il2cpp_domain_get_t)GetProcAddress(mod, "il2cpp_domain_get");
+    auto assembly_open      = (il2cpp_domain_assembly_open_t)GetProcAddress(mod, "il2cpp_domain_assembly_open");
+    auto assembly_get_image = (il2cpp_assembly_get_image_t)GetProcAddress(mod, "il2cpp_assembly_get_image");
+    auto class_from_name    = (il2cpp_class_from_name_t)GetProcAddress(mod, "il2cpp_class_from_name");
+    auto get_method         = (il2cpp_class_get_method_from_name_t)GetProcAddress(mod, "il2cpp_class_get_method_from_name");
+
+    if (!domain_get || !assembly_open || !assembly_get_image || !class_from_name || !get_method) {
+        Log::Info("IL2CPP exports missing");
+        return;
+    }
+
+    void* domain  = domain_get();
+    void* asmCore = assembly_open(domain, "UnityEngine.CoreModule");
+    if (!asmCore)
+        asmCore = assembly_open(domain, "UnityEngine");
+    if (!asmCore) {
+        Log::Info("UnityEngine assembly not found");
+        return;
+    }
+
+    void* image = assembly_get_image(asmCore);
+    if (!image) {
+        Log::Info("UnityEngine image null");
+        return;
+    }
+
+    void* timeClass = class_from_name(image, "UnityEngine", "Time");
+    if (timeClass) {
+        void* mi = get_method(timeClass, "get_deltaTime", 0);
+        if (ReplaceMethod(mi, (void*)Hook_GetDeltaTime, (void**)&g_origGetDeltaTime))
+            Log::Info("Time.get_deltaTime hooked (orig=%p)", g_origGetDeltaTime);
+        else
+            Log::Info("Time.get_deltaTime hook failed");
+    }
+
+    if (Config::Get().unlockFrameRate) {
+        void* appClass = class_from_name(image, "UnityEngine", "Application");
+        if (appClass) {
+            void* mi = get_method(appClass, "set_targetFrameRate", 1);
+            if (ReplaceMethod(mi, (void*)Hook_SetTargetFrameRate, (void**)&g_origSetTargetFrameRate))
+                Log::Info("Application.set_targetFrameRate hooked (orig=%p)", g_origSetTargetFrameRate);
+            else
+                Log::Info("Application.set_targetFrameRate hook failed");
+        }
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+//  entry
+// ---------------------------------------------------------------------------
+void Hooks::Init()
+{
+    timeBeginPeriod(1);
+
+    if (MH_Initialize() != MH_OK) {
+        Log::Info("MinHook init failed");
+        return;
+    }
+
+    HMODULE d3d11 = nullptr;
+    for (int i = 0; i < 100 && !d3d11; ++i) {
+        d3d11 = GetModuleHandleW(L"d3d11.dll");
+        if (!d3d11)
+            Sleep(100);
+    }
+
+    if (d3d11) {
+        void* target = GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain");
+        if (target &&
+            MH_CreateHook(target, (void*)Hook_CreateDeviceAndSwapChain,
+                          (void**)&g_origCreateDeviceAndSwapChain) == MH_OK &&
+            MH_EnableHook(target) == MH_OK) {
+            Log::Info("D3D11CreateDeviceAndSwapChain hooked");
+        } else {
+            Log::Info("D3D11CreateDeviceAndSwapChain hook failed");
+        }
+    } else {
+        Log::Info("d3d11.dll not loaded, swapchain hook unavailable");
+    }
+
+    HookIl2Cpp();
+}
