@@ -801,8 +801,47 @@ void HookIl2Cpp()
 // ---------------------------------------------------------------------------
 //  entry
 // ---------------------------------------------------------------------------
+static void ApplyPatches()
+{
+    Config& c = Config::Get();
+    BYTE* base = ModBase();
+    if (!base)
+        return;
+
+    for (const PatchEntry& pe : c.patches)
+    {
+        BYTE* a = base + pe.rva;
+
+        if (!RegionAllows(a, true))
+        {
+            Log::Info("patch 0x%X: not writable", pe.rva);
+            continue;
+        }
+
+        char before[128] = {};
+        int  n = 0;
+        for (int i = 0; i < pe.len && i < 16; ++i)
+            n += sprintf_s(before + n, sizeof(before) - n, "%02X ", a[i]);
+
+        DWORD old = 0;
+        if (!VirtualProtect(a, (SIZE_T)pe.len, PAGE_EXECUTE_READWRITE, &old))
+        {
+            Log::Info("patch 0x%X: VirtualProtect failed %lu", pe.rva, GetLastError());
+            continue;
+        }
+
+        memset(a, 0x90, (size_t)pe.len);
+        VirtualProtect(a, (SIZE_T)pe.len, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), a, (SIZE_T)pe.len);
+
+        Log::Info("patch NOP 0x%X len=%d  was: %s", pe.rva, pe.len, before);
+    }
+}
+
 void Hooks::Init()
 {
+    ApplyPatches();
+
     timeBeginPeriod(1);
 
     if (MH_Initialize() != MH_OK) {
@@ -837,6 +876,8 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 }
+
+
 
 
 

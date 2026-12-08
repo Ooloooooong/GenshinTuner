@@ -3,6 +3,11 @@
 #include <windows.h>
 #include <vector>
 
+struct PatchEntry {
+    int rva = 0;   // RVA inside the main module
+    int len = 0;   // bytes to NOP
+};
+
 struct Config {
     bool  enabled            = true;
 
@@ -21,6 +26,9 @@ struct Config {
     float            deltaTimeValue = 0.0f; // 0 = probe only
     int              probeInterval  = 60;   // log every N Present calls
     bool             writeEveryFrame = true;
+
+    // ---- code patches -----------------------------------------------------
+    std::vector<PatchEntry> patches;        // NOP these code ranges at load
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;

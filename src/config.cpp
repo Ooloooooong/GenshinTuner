@@ -63,6 +63,51 @@ static void ReadHexList(const wchar_t* section, std::vector<int>& out)
     }
 }
 
+// "0x6E803D7:6, 0x6E803B0:8" -> {{0x6E803D7,6},{0x6E803B0,8}}
+static void ReadPatchList(const wchar_t* section, std::vector<PatchEntry>& out)
+{
+    out.clear();
+
+    wchar_t buf[1024] = {};
+    GetPrivateProfileStringW(section, L"Value", L"", buf, 1024, g_iniPath);
+    if (buf[0] == L'\0')
+        return;
+
+    wchar_t* p = buf;
+    while (*p)
+    {
+        while (*p && (*p == L' ' || *p == L'\t' || *p == L',' || *p == L';'))
+            ++p;
+        if (!*p)
+            break;
+
+        wchar_t* end = nullptr;
+        unsigned long rva = wcstoul(p, &end, 0);
+        if (end == p)
+            break;
+        p = end;
+
+        while (*p == L' ' || *p == L'\t')
+            ++p;
+
+        int len = 1;
+        if (*p == L':')
+        {
+            ++p;
+            wchar_t* e2 = nullptr;
+            unsigned long l = wcstoul(p, &e2, 0);
+            if (e2 != p)
+            {
+                len = (int)l;
+                p = e2;
+            }
+        }
+
+        if (rva > 0 && len > 0 && len <= 32)
+            out.push_back({ (int)rva, len });
+    }
+}
+
 void Config::Load()
 {
     Config& c = Get();
@@ -85,6 +130,8 @@ void Config::Load()
     c.writeEveryFrame   = ReadBool(L"WriteEveryFrame", true);
     c.unlockFrameRate   = ReadBool(L"UnlockFrameRate", false);
 
+    ReadPatchList(L"PatchOffsets", c.patches);
+
     if (c.fixedDeltaTime <= 0.0f)  c.fixedDeltaTime = 0.001499f;
     if (c.groupSize <= 0)          c.groupSize = 1;
     if (c.renderEveryNFrames <= 0) c.renderEveryNFrames = 1;
@@ -92,3 +139,4 @@ void Config::Load()
     if (c.probeInterval < 0)       c.probeInterval = 0;
     if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
+
