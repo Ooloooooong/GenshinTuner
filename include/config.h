@@ -1,14 +1,29 @@
 #pragma once
 
 #include <windows.h>
+#include <vector>
 
 struct Config {
-    bool  enabled          = true;
-    float fixedDeltaTime   = 0.001499f;  // 固定逻辑步长（秒）
-    int   groupSize        = 10;         // 每 N 帧为一组
-    int   renderEveryNFrames = 10;       // 每 N 个逻辑帧才真正 Present 一次
-    bool  unlockFrameRate  = true;       // hook Application.targetFrameRate -> -1
-    bool  disableVSync     = true;       // Present sync 强制 0
+    bool  enabled            = true;
+
+    // ---- render / frame pacing -------------------------------------------
+    bool  disableVSync       = true;   // force Present sync = 0
+    int   frameLimitFps      = 0;      // our own limiter, 0 = off
+    int   renderEveryNFrames = 1;      // Present only every N calls
+    bool  enableGroupPacing  = false;  // fixed-step group pacing
+    float fixedDeltaTime     = 0.001499f;
+    int   groupSize          = 10;
+
+    // ---- memory lock (RVAs relative to the main module) ------------------
+    std::vector<int> targetFpsOffsets;      // int32 candidates
+    int              targetFpsValue = 0;    // 0 = probe only, -1 = unlimited
+    std::vector<int> deltaTimeOffsets;      // float candidates
+    float            deltaTimeValue = 0.0f; // 0 = probe only
+    int              probeInterval  = 60;   // log every N Present calls
+    bool             writeEveryFrame = true;
+
+    // ---- legacy (keeps old ini files loading) ----------------------------
+    bool  unlockFrameRate    = false;
 
     static Config& Get();
     void Load();

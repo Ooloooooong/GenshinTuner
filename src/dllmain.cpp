@@ -32,12 +32,20 @@ static DWORD WINAPI BootThread(LPVOID)
     Log::Init();
     Log::Info("GenshinTuner loaded, ini=%ls", g_iniPath);
 
-    Config::Get().Load();
-    Log::Info("enabled=%d fixedDelta=%.6f group=%d renderEveryN=%d",
-              Config::Get().enabled,
-              Config::Get().fixedDeltaTime,
-              Config::Get().groupSize,
-              Config::Get().renderEveryNFrames);
+    Config& c = Config::Get();
+    c.Load();
+
+    Log::Info("enabled=%d vsyncOff=%d frameLimit=%d renderEveryN=%d groupPacing=%d group=%d fixedDelta=%.6f",
+              c.enabled, c.disableVSync, c.frameLimitFps, c.renderEveryNFrames,
+              c.enableGroupPacing, c.groupSize, c.fixedDeltaTime);
+    Log::Info("targetFps: %zu offsets, write=%d | deltaTime: %zu offsets, write=%.6f | probeEvery=%d",
+              c.targetFpsOffsets.size(), c.targetFpsValue,
+              c.deltaTimeOffsets.size(), c.deltaTimeValue, c.probeInterval);
+
+    for (int off : c.targetFpsOffsets)
+        Log::Info("  targetFps offset 0x%X", off);
+    for (int off : c.deltaTimeOffsets)
+        Log::Info("  deltaTime offset 0x%X", off);
 
     Hooks::Init();
     return 0;
@@ -54,5 +62,3 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID)
     }
     return TRUE;
 }
-
-

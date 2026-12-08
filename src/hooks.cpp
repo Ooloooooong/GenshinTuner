@@ -7,10 +7,12 @@
 #include <dxgi.h>
 #include <MinHook.h>
 
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <vector>
 #include <psapi.h>
+#include <intrin.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -19,7 +21,7 @@
 namespace {
 
 // ---------------------------------------------------------------------------
-//  time
+//  time helpers
 // ---------------------------------------------------------------------------
 double NowSeconds()
 {
@@ -31,8 +33,51 @@ double NowSeconds()
     return double(c.QuadPart) / double(freq.QuadPart);
 }
 
+// hybrid sleep: coarse Sleep() then a short spin, ~50us accuracy
+void SleepUntil(double target)
+{
+    for (;;)
+    {
+        const double rem = target - NowSeconds();
+        if (rem <= 0.0)
+            return;
+        if (rem > 0.0030)
+            Sleep((DWORD)((rem - 0.0018) * 1000.0));
+        else
+            _mm_pause();
+    }
+}
+
 // ---------------------------------------------------------------------------
-//  Present hook  (fixed-step pacing + render throttle + vsync off)
+//  safe memory access (RVA = offset inside the main module image)
+// ---------------------------------------------------------------------------
+BYTE* ModBase()
+{
+    static BYTE* b = (BYTE*)GetModuleHandleW(nullptr);
+    return b;
+}
+
+static bool RegionAllows(void* addr, bool needWrite)
+{
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(addr, &mbi, sizeof(mbi)))
+        return false;
+    if (mbi.State != MEM_COMMIT)
+        return false;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+        return false;
+
+    if (needWrite)
+        return (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+
+    return (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                           PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Present hook plumbing
 // ---------------------------------------------------------------------------
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 
@@ -40,9 +85,14 @@ PresentFn g_origPresent = nullptr;
 
 int    g_frameInGroup   = 0;
 double g_groupStart     = 0.0;
-bool   g_groupInit      = false;
 int    g_presentCounter = 0;
+unsigned long long g_presentTicks = 0;
 
+static int g_overrideFps = INT_MIN;   // INT_MIN = use config
+
+// ---------------------------------------------------------------------------
+//  scanner (Ctrl+F8 / Ctrl+F9)
+// ---------------------------------------------------------------------------
 static std::vector<uintptr_t> g_int60, g_int30, g_float60, g_float30;
 static bool g_have60 = false;
 
@@ -139,11 +189,98 @@ static void HandleScanHotkeys()
         Log::Info("Ctrl+F9: intersection done");
     }
 }
+
+static void HandleLiveHotkeys()
+{
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F7) & 1))
+    {
+        if (g_overrideFps == INT_MIN)      g_overrideFps = -1;
+        else if (g_overrideFps == -1)      g_overrideFps = 120;
+        else if (g_overrideFps == 120)     g_overrideFps = 240;
+        else if (g_overrideFps == 240)     g_overrideFps = 0;
+        else                               g_overrideFps = INT_MIN;
+
+        if (g_overrideFps == INT_MIN) Log::Info("Ctrl+F7: targetFps -> ini value");
+        else                          Log::Info("Ctrl+F7: targetFps -> %d", g_overrideFps);
+    }
+
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_F10) & 1))
+    {
+        Log::Info("Ctrl+F10: dump candidate values");
+        Config& c = Config::Get();
+        BYTE* base = ModBase();
+        for (int off : c.targetFpsOffsets)
+        {
+            if (off <= 0 || !RegionAllows(base + off, false)) continue;
+            Log::Info("  int   RVA 0x%X = %d", off, *(int*)(base + off));
+        }
+        for (int off : c.deltaTimeOffsets)
+        {
+            if (off <= 0 || !RegionAllows(base + off, false)) continue;
+            Log::Info("  float RVA 0x%X = %.6f", off, *(float*)(base + off));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  probe + lock
+// ---------------------------------------------------------------------------
+static void ProbeAndLock()
+{
+    Config& c = Config::Get();
+    BYTE* base = ModBase();
+    if (!base)
+        return;
+
+    ++g_presentTicks;
+
+    const bool logNow = c.probeInterval > 0 &&
+                        (g_presentTicks % (unsigned long long)c.probeInterval) == 0;
+
+    const int wantFps = (g_overrideFps == INT_MIN) ? c.targetFpsValue : g_overrideFps;
+
+    for (int off : c.targetFpsOffsets)
+    {
+        if (off <= 0) continue;
+        BYTE* p = base + off;
+
+        if (!RegionAllows(p, wantFps != 0))
+            continue;
+
+        if (logNow)
+            Log::Info("probe int   RVA 0x%X = %d", off, *(int*)p);
+
+        if (wantFps != 0 && *(int*)p != wantFps)
+            *(int*)p = wantFps;
+    }
+
+    for (int off : c.deltaTimeOffsets)
+    {
+        if (off <= 0) continue;
+        BYTE* p = base + off;
+
+        if (!RegionAllows(p, c.deltaTimeValue > 0.0f))
+            continue;
+
+        if (logNow)
+            Log::Info("probe float RVA 0x%X = %.6f", off, *(float*)p);
+
+        if (c.deltaTimeValue > 0.0f && *(float*)p != c.deltaTimeValue)
+            *(float*)p = c.deltaTimeValue;
+    }
+}
+
 HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     Config& c = Config::Get();
 
     HandleScanHotkeys();
+    HandleLiveHotkeys();
+
+    if (c.writeEveryFrame)
+        ProbeAndLock();
 
     if (!g_origPresent)
         return E_FAIL;
@@ -151,23 +288,34 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     if (!c.enabled)
         return g_origPresent(sc, sync, flags);
 
-    // ---- fixed-step group pacing -----------------------------------------
-    if (!g_groupInit) {
-        g_groupStart = NowSeconds();
-        g_groupInit  = true;
+    // ---- our own frame limiter -------------------------------------------
+    static double nextFrame = 0.0;
+    if (c.frameLimitFps > 0)
+    {
+        const double period = 1.0 / (double)c.frameLimitFps;
+        const double now    = NowSeconds();
+
+        if (nextFrame <= 0.0 || nextFrame < now - 0.25)
+            nextFrame = now + period;
+
+        SleepUntil(nextFrame);
+        nextFrame += period;
     }
 
-    ++g_frameInGroup;
-    if (g_frameInGroup >= c.groupSize) {
-        const double target = g_groupStart + double(c.fixedDeltaTime) * c.groupSize;
-        const double now    = NowSeconds();
-        if (now < target) {
-            const DWORD ms = DWORD((target - now) * 1000.0);
-            if (ms > 0)
-                Sleep(ms);
+    // ---- fixed-step group pacing -----------------------------------------
+    if (c.enableGroupPacing && c.groupSize > 1)
+    {
+        if (g_groupStart <= 0.0)
+            g_groupStart = NowSeconds();
+
+        ++g_frameInGroup;
+        if (g_frameInGroup >= c.groupSize)
+        {
+            const double target = g_groupStart + double(c.fixedDeltaTime) * c.groupSize;
+            SleepUntil(target);
+            g_groupStart   = target;
+            g_frameInGroup = 0;
         }
-        g_groupStart   = target;
-        g_frameInGroup = 0;
     }
 
     // ---- render throttle --------------------------------------------------
@@ -279,6 +427,7 @@ static void HookPresentGlobally()
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 }
+
 HRESULT WINAPI Hook_CreateDeviceAndSwapChain(
     IDXGIAdapter* adapter, D3D_DRIVER_TYPE driverType, HMODULE software,
     UINT flags, const D3D_FEATURE_LEVEL* featureLevels, UINT featureLevelCount,
@@ -297,7 +446,7 @@ HRESULT WINAPI Hook_CreateDeviceAndSwapChain(
 }
 
 // ---------------------------------------------------------------------------
-//  IL2CPP
+//  IL2CPP (kept for builds that still export the API)
 // ---------------------------------------------------------------------------
 struct Il2CppMethodInfo {
     void*       methodPointer;
@@ -366,13 +515,13 @@ HMODULE FindIl2CppModule()
 void HookIl2Cpp()
 {
     HMODULE mod = nullptr;
-    for (int i = 0; i < 150 && !mod; ++i) {
+    for (int i = 0; i < 50 && !mod; ++i) {
         mod = FindIl2CppModule();
         if (!mod)
             Sleep(100);
     }
     if (!mod) {
-        Log::Info("IL2CPP module not found");
+        Log::Info("IL2CPP module not found (memory-lock path only)");
         return;
     }
 
@@ -461,8 +610,3 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 }
-
-
-
-
-

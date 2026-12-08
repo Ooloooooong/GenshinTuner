@@ -23,7 +23,7 @@ static int ReadInt(const wchar_t* section, int def)
     wchar_t buf[64] = {};
     GetPrivateProfileStringW(section, L"Value", L"", buf, 64, g_iniPath);
     if (buf[0] != L'\0')
-        return _wtoi(buf);
+        return (int)wcstol(buf, nullptr, 0);
     return def;
 }
 
@@ -36,17 +36,59 @@ static float ReadFloat(const wchar_t* section, float def)
     return def;
 }
 
+// "0x586E3BC, 0x5873570 0x5749238" -> {0x586E3BC, 0x5873570, 0x5749238}
+static void ReadHexList(const wchar_t* section, std::vector<int>& out)
+{
+    out.clear();
+
+    wchar_t buf[1024] = {};
+    GetPrivateProfileStringW(section, L"Value", L"", buf, 1024, g_iniPath);
+    if (buf[0] == L'\0')
+        return;
+
+    wchar_t* p = buf;
+    while (*p)
+    {
+        while (*p && (*p == L' ' || *p == L'\t' || *p == L',' || *p == L';'))
+            ++p;
+        if (!*p)
+            break;
+
+        wchar_t* end = nullptr;
+        unsigned long v = wcstoul(p, &end, 0);
+        if (end == p)
+            break;
+        out.push_back((int)v);
+        p = end;
+    }
+}
+
 void Config::Load()
 {
     Config& c = Get();
+
     c.enabled            = ReadBool(L"Enabled", true);
+    c.disableVSync       = ReadBool(L"DisableVSync", true);
+    c.frameLimitFps      = ReadInt(L"FrameLimitFps", 0);
+    c.renderEveryNFrames = ReadInt(L"RenderEveryNFrames", 1);
+    c.enableGroupPacing  = ReadBool(L"EnableGroupPacing", false);
     c.fixedDeltaTime     = ReadFloat(L"FixedDeltaTime", 0.001499f);
     c.groupSize          = ReadInt(L"GroupSize", 10);
-    c.renderEveryNFrames = ReadInt(L"RenderEveryNFrames", 1);
-    c.unlockFrameRate    = ReadBool(L"UnlockFrameRate", false);
-    c.disableVSync       = ReadBool(L"DisableVSync", true);
+
+    ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);
+    c.targetFpsValue = ReadInt(L"TargetFpsValue", 0);
+
+    ReadHexList(L"DeltaTimeOffsets", c.deltaTimeOffsets);
+    c.deltaTimeValue = ReadFloat(L"DeltaTimeValue", 0.0f);
+
+    c.probeInterval     = ReadInt(L"ProbeInterval", 60);
+    c.writeEveryFrame   = ReadBool(L"WriteEveryFrame", true);
+    c.unlockFrameRate   = ReadBool(L"UnlockFrameRate", false);
 
     if (c.fixedDeltaTime <= 0.0f)  c.fixedDeltaTime = 0.001499f;
     if (c.groupSize <= 0)          c.groupSize = 1;
     if (c.renderEveryNFrames <= 0) c.renderEveryNFrames = 1;
+    if (c.frameLimitFps < 0)       c.frameLimitFps = 0;
+    if (c.probeInterval < 0)       c.probeInterval = 0;
+    if (c.deltaTimeValue < 0.0f)   c.deltaTimeValue = 0.0f;
 }
