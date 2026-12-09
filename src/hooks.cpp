@@ -127,6 +127,8 @@ static volatile bool g_drawEnabled = true;
 static volatile unsigned long long g_drawCalls = 0;
 static volatile unsigned long long g_drawsThisFrame = 0;
 static volatile unsigned long long g_realPresents = 0;
+static volatile unsigned long long g_presentCalls = 0;   // every origPresent call
+static volatile unsigned long long g_presentFails = 0;   // calls that returned failure
 static void* g_ctxVtbl = nullptr;   // immediate context vtable, for lazy hooks
 static volatile float g_ovFps   = 0.0f;
 static volatile float g_ovRender = 0.0f;
@@ -941,8 +943,10 @@ static void TickFpsMeter()
         const double drawsPerSec = double(drawsNow - lastDraws) / dt;
         lastDraws = drawsNow;
 
-        Log::Info("loop fps = %.2f  (presents=%llu, limit=%d, throttle=%d, draws/s=%.0f, tfps=%d, cache=%d)",
-                  g_fpsLast, (unsigned long long)g_totalPresents, lim, every, drawsPerSec, tfps, cache);
+        Log::Info("loop fps = %.2f  (presents=%llu, calls=%llu, fails=%llu, limit=%d, throttle=%d, draws/s=%.0f, tfps=%d, cache=%d, mul=%d)",
+                  g_fpsLast, (unsigned long long)g_totalPresents,
+                  (unsigned long long)g_presentCalls, (unsigned long long)g_presentFails,
+                  lim, every, drawsPerSec, tfps, cache, g_vfpsMul);
     }
 }
 
@@ -1169,12 +1173,20 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     {
         hr = g_origPresent(sc, s, flags);
     }
+    ++g_presentCalls;
+    if (FAILED(hr))
+        ++g_presentFails;
 
     // Virtual frames: repeat the (non-sequencing) present so external fps
     // overlays read logic_rate * mul while the screen still updates normally.
     const int mul = g_vfpsMul;
     for (int i = 1; i < mul; ++i)
-        g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
+    {
+        const HRESULT r = g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
+        ++g_presentCalls;
+        if (FAILED(r))
+            ++g_presentFails;
+    }
 
     return hr;
 }
@@ -1204,10 +1216,18 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
     {
         hr = g_origPresent1(sc, s, flags, pp);
     }
+    ++g_presentCalls;
+    if (FAILED(hr))
+        ++g_presentFails;
 
     const int mul = g_vfpsMul;
     for (int i = 1; i < mul; ++i)
-        g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
+    {
+        const HRESULT r = g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
+        ++g_presentCalls;
+        if (FAILED(r))
+            ++g_presentFails;
+    }
 
     return hr;
 }
@@ -1869,22 +1889,6 @@ void Hooks::Init()
 
     HookPresentGlobally();
     HookIl2Cpp();
-
-    // Only touch the clock when a scale other than 1 is requested: an inline
-    // hook on kernel32 is exactly what the anti-cheat flagged.
-    if (Config::Get().timeScale != 1.0)
-    {
-        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-        void* qpc = k32 ? GetProcAddress(k32, "QueryPerformanceCounter") : nullptr;
-        if (qpc &&
-            MH_CreateHook(qpc, (void*)Hook_QPC, (void**)&g_origQPC) == MH_OK &&
-            MH_EnableHook(qpc) == MH_OK)
-            Log::Info("QueryPerformanceCounter hooked (timeScale=%.2f)", g_timeScale);
-        else
-            Log::Info("QueryPerformanceCounter hook failed");
-    }
-
-
 
     CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
     CreateThread(nullptr, 0, StallWatchThread, nullptr, 0, nullptr);
