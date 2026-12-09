@@ -106,6 +106,7 @@ static volatile int   g_ovEvery = 1;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 static unsigned long long g_tfpsWrites = 0;
+static unsigned long long g_dtWrites = 0;
 
 // runtime overrides for the two knobs the video cares about
 static int g_rtFrameLimit   = INT_MIN;   // INT_MIN = use config
@@ -1012,6 +1013,29 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
         }
     }
 
+    // ---- fixed logic timestep -------------------------------------------
+    // The game derives deltaTime from wall-clock time, so a fast logic loop
+    // still advances the world at real-time speed and frame-rate-driven
+    // mechanics do not speed up. Pinning deltaTime to a fixed step makes the
+    // world advance 1 step per logic frame, exactly like the video.
+    if (c.enabled && c.fixedDeltaTime > 0.0f)
+    {
+        float* dt  = (float*)(ModBase() + 0x6E803B8);
+        float* udt = (float*)(ModBase() + 0x6E803B4);
+        if (IsCommitted(dt, 4))
+        {
+            const float before = *dt;
+            *dt = c.fixedDeltaTime;
+            if (IsCommitted(udt, 4))
+                *udt = c.fixedDeltaTime;
+
+            ++g_dtWrites;
+            if (g_dtWrites <= 5 || (g_dtWrites % 600) == 0)
+                Log::Info("deltaTime 0x6E803B8: %.6f -> %.6f (write #%llu)",
+                          before, c.fixedDeltaTime, (unsigned long long)g_dtWrites);
+        }
+    }
+
     if (c.writeEveryFrame)
         ProbeAndLock();
 
@@ -1092,7 +1116,8 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     if (!PreFrame(sync, s, rendered))
         return S_OK;
 
-    ++g_realPresents;
+    if (rendered)
+        ++g_realPresents;
 
     // Logic-only frame: do not advance the swap chain, just let the counter
     // tick so external fps overlays report the logic rate. Falls back to a
@@ -1118,7 +1143,8 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
     if (!PreFrame(sync, s, rendered))
         return S_OK;
 
-    ++g_realPresents;
+    if (rendered)
+        ++g_realPresents;
 
     if (!rendered && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE))
     {
