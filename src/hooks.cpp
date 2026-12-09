@@ -1296,6 +1296,28 @@ using ClearDSVFn = void(WINAPI*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, 
 static ClearRTVFn g_oClearRTV = nullptr;
 static ClearDSVFn g_oClearDSV = nullptr;
 
+// One-shot stack dump from a draw call. The frames that fall inside the main
+// module are the engine's own render path -- that is what we have to skip on
+// non-rendered frames to get the logic rate up.
+static void DumpCallStack(const char* tag)
+{
+    void* frames[40] = {};
+    const USHORT n = RtlCaptureStackBackTrace(0, 40, frames, nullptr);
+    BYTE* base = ModBase();
+    Log::Info("stack dump (%s): %u frames", tag, (unsigned)n);
+    for (USHORT i = 0; i < n; ++i)
+    {
+        unsigned long long rva = 0;
+        if (base && (BYTE*)frames[i] >= base)
+        {
+            const unsigned long long d = (unsigned long long)((BYTE*)frames[i] - base);
+            if (d < 0x20000000ULL)
+                rva = d;
+        }
+        Log::Info("  #%u %p rva=0x%llX", (unsigned)i, frames[i], rva);
+    }
+}
+
 void WINAPI Hook_ClearRTV(ID3D11DeviceContext* c, ID3D11RenderTargetView* v, const FLOAT col[4])
 {
     if (g_drawEnabled && g_oClearRTV) g_oClearRTV(c, v, col);
@@ -1308,6 +1330,13 @@ void WINAPI Hook_ClearDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* v,
 
 void WINAPI Hook_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b)
 {
+    static bool s_dumped = false;
+    if (!s_dumped)
+    {
+        s_dumped = true;
+        DumpCallStack("DrawIndexed");
+    }
+
     ++g_drawCalls;
     ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawIndexed) g_oDrawIndexed(c, n, s, b);
