@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
@@ -504,6 +505,57 @@ static DWORD WINAPI HeartbeatThread(LPVOID)
     return 0;
 }
 
+// Suspend every thread, read its RIP, map it back to the main module RVA and
+// log it. Called once when the render loop freezes, so the log tells us the
+// exact function the main thread is stuck in.
+static void DumpThreadRips()
+{
+    BYTE* base = ModBase();
+    const DWORD pid = GetCurrentProcessId();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+
+    THREADENTRY32 te = {};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te))
+    {
+        do
+        {
+            if (te.th32OwnerProcessID != pid)
+                continue;
+
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                   THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if (!th)
+                continue;
+
+            SuspendThread(th);
+
+            CONTEXT ctx = {};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(th, &ctx))
+            {
+                unsigned long long rva = 0;
+                if (base && ctx.Rip >= (DWORD64)base)
+                {
+                    const unsigned long long d = ctx.Rip - (DWORD64)base;
+                    if (d < 0x20000000ULL)
+                        rva = d;
+                }
+                Log::Info("thread %lu rip=%p rva=0x%llX", te.th32ThreadID,
+                          (void*)ctx.Rip, rva);
+            }
+
+            ResumeThread(th);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+
+    CloseHandle(snap);
+}
+
 static DWORD WINAPI StallWatchThread(LPVOID)
 {
     unsigned long long last = 0;
@@ -521,6 +573,7 @@ static DWORD WINAPI StallWatchThread(LPVOID)
                 if (base && IsCommitted(base + 0x586E3BC, 4))
                     cache = *(int*)(base + 0x586E3BC);
                 Log::Info("STALL: no Present for 4s (presents=%llu, cache=%d)", cur, cache);
+                DumpThreadRips();
             }
         }
         else
@@ -896,6 +949,44 @@ static bool PreFrame(UINT sync, UINT& outSync)
     HandleScanHotkeys();
     HandleLiveHotkeys();
 
+    // ---- loading gate -----------------------------------------------------
+    // While the login scene loads, the game pins the per-frame cache to 30 and
+    // runs its own loader at 2000+ fps. Touching vsync / pacing / fps there is
+    // what froze the loader at "Save DownloadPref". Until the game itself asks
+    // for 60+, stay a pure passthrough: no vsync override, no limiter, no
+    // throttle, no probe writes.
+    const bool worldLoaded = ShouldWriteTargetFps();
+
+    static bool s_worldLogged = false;
+    if (worldLoaded && !s_worldLogged)
+    {
+        s_worldLogged = true;
+        Log::Info("gate: WORLD entered (cache>=60) -> taking over "
+                  "(targetFps=%d, vsyncOff=%d, every=%d, skipDraws=%d)",
+                  c.targetFpsValue, c.disableVSync ? 1 : 0,
+                  c.renderEveryNFrames, c.skipDraws ? 1 : 0);
+
+        const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
+        if (skip && g_ctxVtbl)
+            InstallDrawHooks((void**)g_ctxVtbl, "world-enter");
+    }
+
+    if (!worldLoaded)
+    {
+        static unsigned long long s_lastGateLog = 0;
+        if (g_totalPresents - s_lastGateLog >= 20000)
+        {
+            s_lastGateLog = g_totalPresents;
+            BYTE* base = ModBase();
+            int cache = (base && IsCommitted(base + 0x586E3BC, 4))
+                            ? *(int*)(base + 0x586E3BC) : -1;
+            Log::Info("gate: loading, passthrough (cache=%d, presents=%llu)",
+                      cache, (unsigned long long)g_totalPresents);
+        }
+        outSync = sync;   // keep the game's own vsync / interval
+        return true;
+    }
+
     // ---- unlock: Application.targetFrameRate is a plain int in .data -----
     // 0x55B0764 is the real variable; 0x586E3BC is only the per-frame cache
     // that the game overwrites 60 times a second, which is why writing the
@@ -1171,6 +1262,15 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 static DWORD WINAPI OverlayThread(LPVOID)
 {
+    // Wait for the world before creating the topmost layered window. Creating
+    // it during loading can fight the game's fullscreen swapchain.
+    for (int i = 0; i < 900; ++i)
+    {
+        if (ShouldWriteTargetFps())
+            break;
+        Sleep(100);
+    }
+
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc   = OverlayWndProc;
     wc.hInstance     = GetModuleHandleW(nullptr);
