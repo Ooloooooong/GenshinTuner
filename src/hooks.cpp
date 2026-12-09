@@ -1021,18 +1021,27 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
     if (c.enabled && c.fixedDeltaTime > 0.0f)
     {
         float* dt  = (float*)(ModBase() + 0x6E803B8);
-        float* udt = (float*)(ModBase() + 0x6E803B4);
         if (IsCommitted(dt, 4))
         {
-            const float before = *dt;
-            *dt = c.fixedDeltaTime;
-            if (IsCommitted(udt, 4))
-                *udt = c.fixedDeltaTime;
+            // The Time struct lives in a read-only mapped page; writing it
+            // without lifting protection faults the game immediately.
+            DWORD old = 0;
+            if (VirtualProtect(dt, sizeof(float), PAGE_READWRITE, &old))
+            {
+                const float before = *dt;
+                *dt = c.fixedDeltaTime;
+                VirtualProtect(dt, sizeof(float), old, &old);
 
-            ++g_dtWrites;
-            if (g_dtWrites <= 5 || (g_dtWrites % 600) == 0)
-                Log::Info("deltaTime 0x6E803B8: %.6f -> %.6f (write #%llu)",
-                          before, c.fixedDeltaTime, (unsigned long long)g_dtWrites);
+                ++g_dtWrites;
+                if (g_dtWrites <= 5 || (g_dtWrites % 600) == 0)
+                    Log::Info("deltaTime 0x6E803B8: %.6f -> %.6f (write #%llu)",
+                              before, c.fixedDeltaTime, (unsigned long long)g_dtWrites);
+            }
+            else if (g_dtWrites == 0)
+            {
+                ++g_dtWrites;
+                Log::Info("deltaTime 0x6E803B8: not writable (protect failed), skipped");
+            }
         }
     }
 
