@@ -95,7 +95,11 @@ unsigned long long g_presentTicks = 0;
 static volatile unsigned long long g_totalPresents = 0;
 static volatile bool g_drawEnabled = true;
 static volatile unsigned long long g_drawCalls = 0;
+static volatile unsigned long long g_drawsThisFrame = 0;
+static bool g_nextPresent = true;
+static volatile unsigned long long g_realPresents = 0;
 static volatile float g_ovFps   = 0.0f;
+static volatile float g_ovRender = 0.0f;
 static volatile int   g_ovLimit = 0;
 static volatile int   g_ovEvery = 1;
 
@@ -802,6 +806,10 @@ static void TickFpsMeter()
         g_ovLimit = lim;
         g_ovEvery = every;
 
+        static unsigned long long lastReal = 0;
+        g_ovRender = (float)(double(g_realPresents - lastReal) / dt);
+        lastReal = g_realPresents;
+
         static unsigned long long lastDraws = 0;
         const unsigned long long drawsNow = g_drawCalls;
         const double drawsPerSec = double(drawsNow - lastDraws) / dt;
@@ -899,15 +907,29 @@ static bool PreFrame(UINT sync, UINT& outSync)
     ++g_presentCounter;
 
     bool doPresent = true;
-    if (effEvery > 1)
-        doPresent = (g_presentCounter % effEvery) == 0;
 
-    // the draw hooks fire *before* Present, so the flag has to be armed one
-    // frame ahead: frame N+1 draws exactly when frame N+1 will present.
-    if (c.skipDraws && effEvery > 1)
-        g_drawEnabled = ((g_presentCounter + 1) % effEvery) == 0;
+    if (effEvery > 1)
+    {
+        // The draw hooks run before Present, so the decision for a frame has
+        // to be made one frame early. A "light" frame (loading screen, pure UI,
+        // fewer than 64 draws) is never skipped: dropping its only draw call
+        // leaves the back buffer blank and the game hangs on a white screen.
+        doPresent = g_nextPresent;
+
+        const bool heavy = g_drawsThisFrame >= 64;
+        const bool nextPresent = !heavy || ((g_presentCounter + 1) % effEvery) == 0;
+
+        g_drawEnabled = c.skipDraws ? nextPresent : true;
+        g_nextPresent = nextPresent;
+    }
     else
+    {
+        doPresent     = true;
         g_drawEnabled = true;
+        g_nextPresent = true;
+    }
+
+    g_drawsThisFrame = 0;
 
     outSync = c.disableVSync ? 0 : sync;
     return doPresent;
@@ -922,6 +944,7 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     if (!PreFrame(sync, s))
         return S_OK;
 
+    ++g_realPresents;
     return g_origPresent(sc, s, flags);
 }
 
@@ -935,6 +958,7 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
     if (!PreFrame(sync, s))
         return S_OK;
 
+    ++g_realPresents;
     return g_origPresent1(sc, s, flags, pp);
 }
 
@@ -966,46 +990,55 @@ static DrawIndirectFn         g_oDispatchIndirect     = nullptr;
 void WINAPI Hook_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawIndexed) g_oDrawIndexed(c, n, s, b);
 }
 void WINAPI Hook_Draw(ID3D11DeviceContext* c, UINT n, UINT s)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDraw) g_oDraw(c, n, s);
 }
 void WINAPI Hook_DrawIndexedInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, INT b, UINT si)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawIndexedInstanced) g_oDrawIndexedInstanced(c, n, inst, s, b, si);
 }
 void WINAPI Hook_DrawInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, UINT si)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawInstanced) g_oDrawInstanced(c, n, inst, s, si);
 }
 void WINAPI Hook_DrawAuto(ID3D11DeviceContext* c)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawAuto) g_oDrawAuto(c);
 }
 void WINAPI Hook_DrawIndexedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawIndexedIndirect) g_oDrawIndexedIndirect(c, b, o);
 }
 void WINAPI Hook_DrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDrawInstancedIndirect) g_oDrawInstancedIndirect(c, b, o);
 }
 void WINAPI Hook_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDispatch) g_oDispatch(c, x, y, z);
 }
 void WINAPI Hook_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
+    ++g_drawsThisFrame;
     if (g_drawEnabled && g_oDispatchIndirect) g_oDispatchIndirect(c, b, o);
 }
 
@@ -1065,7 +1098,8 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HGDIOBJ old = SelectObject(dc, f);
 
         wchar_t buf[128];
-        swprintf_s(buf, L"FPS %.1f\nlimit %d   1/%d", g_ovFps, g_ovLimit, g_ovEvery);
+        swprintf_s(buf, L"logic %.1f\nrender %.1f   limit %d   1/%d",
+                   g_ovFps, g_ovRender, g_ovLimit, g_ovEvery);
         DrawTextW(dc, buf, -1, &rc, DT_LEFT | DT_TOP | DT_NOCLIP);
 
         SelectObject(dc, old);
