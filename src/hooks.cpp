@@ -129,6 +129,36 @@ static volatile unsigned long long g_drawsThisFrame = 0;
 static volatile unsigned long long g_realPresents = 0;
 static volatile unsigned long long g_presentCalls = 0;   // every origPresent call
 static volatile unsigned long long g_presentFails = 0;   // calls that returned failure
+
+// Overlays that do not count Present calls read these instead.
+using GetFrameStatsFn      = HRESULT(WINAPI*)(IDXGISwapChain*, DXGI_FRAME_STATISTICS*);
+using GetLastPresentCountFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT*);
+static GetFrameStatsFn       g_origGetFrameStats = nullptr;
+static GetLastPresentCountFn g_origLastPresentCount = nullptr;
+
+HRESULT WINAPI Hook_GetFrameStats(IDXGISwapChain* sc, DXGI_FRAME_STATISTICS* st)
+{
+    if (!g_origGetFrameStats)
+        return E_FAIL;
+    const HRESULT hr = g_origGetFrameStats(sc, st);
+    if (SUCCEEDED(hr) && st)
+    {
+        const UINT m = (UINT)(g_vfpsMul > 1 ? g_vfpsMul : 1);
+        st->PresentCount        *= m;
+        st->PresentRefreshCount *= m;
+    }
+    return hr;
+}
+
+HRESULT WINAPI Hook_GetLastPresentCount(IDXGISwapChain* sc, UINT* count)
+{
+    if (!g_origLastPresentCount)
+        return E_FAIL;
+    const HRESULT hr = g_origLastPresentCount(sc, count);
+    if (SUCCEEDED(hr) && count && g_vfpsMul > 1)
+        *count *= (UINT)g_vfpsMul;
+    return hr;
+}
 static void* g_ctxVtbl = nullptr;   // immediate context vtable, for lazy hooks
 static volatile float g_ovFps   = 0.0f;
 static volatile float g_ovRender = 0.0f;
@@ -1483,6 +1513,27 @@ static void InstallPresentHooks(void** vtbl, const char* tag)
             g_origPresent1 = nullptr;
             Log::Info("%s: Present1 hook failed", tag);
         }
+    }
+
+    // fps overlays read the swap chain counters directly on some drivers
+    if (!g_origGetFrameStats && vtbl[16])
+    {
+        if (MH_CreateHook(vtbl[16], (void*)Hook_GetFrameStats,
+                          (void**)&g_origGetFrameStats) == MH_OK &&
+            MH_EnableHook(vtbl[16]) == MH_OK)
+            Log::Info("%s: GetFrameStatistics hooked", tag);
+        else
+            g_origGetFrameStats = nullptr;
+    }
+
+    if (!g_origLastPresentCount && vtbl[17])
+    {
+        if (MH_CreateHook(vtbl[17], (void*)Hook_GetLastPresentCount,
+                          (void**)&g_origLastPresentCount) == MH_OK &&
+            MH_EnableHook(vtbl[17]) == MH_OK)
+            Log::Info("%s: GetLastPresentCount hooked", tag);
+        else
+            g_origLastPresentCount = nullptr;
     }
 }
 
