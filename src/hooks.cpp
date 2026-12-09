@@ -1018,7 +1018,7 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
     // still advances the world at real-time speed and frame-rate-driven
     // mechanics do not speed up. Pinning deltaTime to a fixed step makes the
     // world advance 1 step per logic frame, exactly like the video.
-    if (c.enabled && c.fixedDeltaTime > 0.0f)
+    if (c.enabled && c.forceDeltaTime && c.fixedDeltaTime > 0.0f)
     {
         float* dt  = (float*)(ModBase() + 0x6E803B8);
         if (IsCommitted(dt, 4))
@@ -1042,6 +1042,29 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
                 ++g_dtWrites;
                 Log::Info("deltaTime 0x6E803B8: not writable (protect failed), skipped");
             }
+        }
+    }
+    else if (c.enabled)
+    {
+        // Read-only probe: dump the floats around the Time struct so we can
+        // identify the real deltaTime field. 0x6E803B8 turned out to hold
+        // 2.7e17, i.e. it is not deltaTime.
+        static unsigned long long probeTick = 0;
+        if ((probeTick++ % 600) == 0)
+        {
+            BYTE* base = ModBase();
+            char line[640] = {};
+            int n = 0;
+            for (int off = 0x6E80390; off <= 0x6E803E0; off += 4)
+            {
+                if (!base || !IsCommitted(base + off, 4))
+                    continue;
+                const float f = *(float*)(base + off);
+                n += sprintf_s(line + n, sizeof(line) - n, "%X=%g ", off, f);
+                if (n > (int)sizeof(line) - 32)
+                    break;
+            }
+            Log::Info("time probe: %s", line);
         }
     }
 

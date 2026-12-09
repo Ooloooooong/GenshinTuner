@@ -22,6 +22,7 @@ struct Config {
     bool  enableGroupPacing  = false;  // fixed-step group pacing
     float fixedDeltaTime     = 0.001499f;
     int   groupSize          = 10;
+    bool  forceDeltaTime     = false;  // write fixedDeltaTime into the Time struct
 
     // ---- memory lock (RVAs relative to the main module) ------------------
     int              targetFpsRva = 0;      // Application.targetFrameRate (single int)

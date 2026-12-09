@@ -150,6 +150,7 @@ void Config::Load()
     c.enableGroupPacing  = ReadBool(L"EnableGroupPacing", false);
     c.fixedDeltaTime     = ReadFloat(L"FixedDeltaTime", 0.001499f);
     c.groupSize          = ReadInt(L"GroupSize", 10);
+    c.forceDeltaTime     = ReadBool(L"ForceDeltaTime", false);
 
     c.targetFpsRva = ReadInt(L"TargetFpsRva", 0);
     ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);
