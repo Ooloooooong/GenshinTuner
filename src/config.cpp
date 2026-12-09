@@ -146,6 +146,7 @@ void Config::Load()
     c.frameLimitFps      = ReadInt(L"FrameLimitFps", 0);
     c.renderEveryNFrames = ReadInt(L"RenderEveryNFrames", 1);
     c.skipDraws          = ReadBool(L"SkipDraws", false);
+    c.showOverlay        = ReadBool(L"ShowOverlay", true);
     c.enableGroupPacing  = ReadBool(L"EnableGroupPacing", false);
     c.fixedDeltaTime     = ReadFloat(L"FixedDeltaTime", 0.001499f);
     c.groupSize          = ReadInt(L"GroupSize", 10);

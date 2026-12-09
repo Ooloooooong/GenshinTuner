@@ -18,6 +18,7 @@ struct Config {
     int   frameLimitFps      = 0;      // our own limiter, 0 = off
     int   renderEveryNFrames = 1;      // Present only every N calls
     bool  skipDraws          = false;  // drop draw calls on non-rendered frames
+    bool  showOverlay        = true;   // own always-on-top fps window
     bool  enableGroupPacing  = false;  // fixed-step group pacing
     float fixedDeltaTime     = 0.001499f;
     int   groupSize          = 10;

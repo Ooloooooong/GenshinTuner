@@ -795,6 +795,10 @@ static void TickFpsMeter()
         const int every = (g_rtRenderEveryN == INT_MIN) ? c.renderEveryNFrames : g_rtRenderEveryN;
         const int lim   = (g_rtFrameLimit == INT_MIN) ? c.frameLimitFps : g_rtFrameLimit;
 
+        g_ovFps   = (float)g_fpsLast;
+        g_ovLimit = lim;
+        g_ovEvery = every;
+
         static unsigned long long lastDraws = 0;
         const unsigned long long drawsNow = g_drawCalls;
         const double drawsPerSec = double(drawsNow - lastDraws) / dt;
@@ -1030,6 +1034,77 @@ static void InstallDrawHooks(void** vtbl, const char* tag)
             ++ok;
     }
     Log::Info("%s: draw hooks installed %d/%d", tag, ok, (int)(sizeof(slots) / sizeof(slots[0])));
+}
+
+// ---------------------------------------------------------------------------
+//  own overlay window: GDI, always on top, click-through.
+//  independent from the swapchain so it survives draw skipping.
+// ---------------------------------------------------------------------------
+static volatile float g_ovFps   = 0.0f;
+static volatile int   g_ovLimit = 0;
+static volatile int   g_ovEvery = 1;
+
+static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_PAINT)
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+
+        RECT rc;
+        GetClientRect(h, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(6, 6, 6));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(0, 255, 128));
+
+        HFONT f = CreateFontW(-18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              FIXED_PITCH | FF_MODERN, L"Consolas");
+        HGDIOBJ old = SelectObject(dc, f);
+
+        wchar_t buf[128];
+        swprintf_s(buf, L"FPS %.1f\nlimit %d   1/%d", g_ovFps, g_ovLimit, g_ovEvery);
+        DrawTextW(dc, buf, -1, &rc, DT_LEFT | DT_TOP | DT_NOCLIP);
+
+        SelectObject(dc, old);
+        DeleteObject(f);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static DWORD WINAPI OverlayThread(LPVOID)
+{
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc   = OverlayWndProc;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"GenshinTunerOverlayWnd";
+    RegisterClassExW(&wc);
+
+    HWND h = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        wc.lpszClassName, L"", WS_POPUP, 24, 24, 230, 64,
+        nullptr, nullptr, wc.hInstance, nullptr);
+    if (!h)
+    {
+        Log::Info("overlay: CreateWindowEx failed %lu", GetLastError());
+        return 0;
+    }
+
+    SetLayeredWindowAttributes(h, 0, 205, LWA_ALPHA);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+
+    for (;;)
+    {
+        InvalidateRect(h, nullptr, FALSE);
+        UpdateWindow(h);
+        Sleep(250);
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,6 +1515,9 @@ void Hooks::Init()
     }
 
     timeBeginPeriod(1);
+
+    if (Config::Get().showOverlay)
+        CreateThread(nullptr, 0, OverlayThread, nullptr, 0, nullptr);
 
     if (Config::Get().targetFpsThread && Config::Get().targetFpsValue != 0)
         CreateThread(nullptr, 0, FpsWriterThread, nullptr, 0, nullptr);
