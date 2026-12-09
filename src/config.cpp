@@ -151,6 +151,9 @@ void Config::Load()
     c.fixedDeltaTime     = ReadFloat(L"FixedDeltaTime", 0.001499f);
     c.groupSize          = ReadInt(L"GroupSize", 10);
     c.forceDeltaTime     = ReadBool(L"ForceDeltaTime", false);
+    c.timeScale          = (double)ReadFloat(L"TimeScale", 1.0f);
+    if (c.timeScale <= 0.0) c.timeScale = 1.0;
+    if (c.timeScale > 8.0)  c.timeScale = 8.0;
 
     c.targetFpsRva = ReadInt(L"TargetFpsRva", 0);
     ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);

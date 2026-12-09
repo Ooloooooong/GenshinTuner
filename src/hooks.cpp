@@ -29,12 +29,16 @@ namespace {
 // ---------------------------------------------------------------------------
 double NowSeconds()
 {
-    static LARGE_INTEGER freq = {};
-    if (!freq.QuadPart)
-        QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) / double(freq.QuadPart);
+    // Deliberately not QPC: QueryPerformanceCounter is hooked below to scale
+    // the game's clock, and our own pacing/meters must stay on real time.
+    static ULONGLONG start = 0;
+    if (!start)
+    {
+        start = GetTickCount64();
+        if (!start)
+            start = 1;
+    }
+    return double(GetTickCount64() - start) / 1000.0;
 }
 
 // hybrid sleep: coarse Sleep() then a short spin, ~50us accuracy
@@ -88,6 +92,30 @@ using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRE
 
 PresentFn  g_origPresent  = nullptr;
 Present1Fn g_origPresent1 = nullptr;
+
+// ---------------------------------------------------------------------------
+//  time source scaling
+//  The video's "1666 fps / 2x flow" is not a frame-rate change, it is a clock
+//  change. Hook QueryPerformanceCounter and multiply the returned counter.
+//  Our own pacing uses GetTickCount64, so it stays on real time.
+// ---------------------------------------------------------------------------
+using QPCFn = BOOL(WINAPI*)(LARGE_INTEGER*);
+static QPCFn g_origQPC = nullptr;
+static volatile double g_timeScale = 1.0;
+
+BOOL WINAPI Hook_QPC(LARGE_INTEGER* li)
+{
+    if (!g_origQPC)
+        return FALSE;
+    const BOOL ok = g_origQPC(li);
+    if (ok && li)
+    {
+        const double s = g_timeScale;
+        if (s != 1.0)
+            li->QuadPart = (LONGLONG)((double)li->QuadPart * s);
+    }
+    return ok;
+}
 
 int    g_frameInGroup   = 0;
 double g_groupStart     = 0.0;
@@ -502,62 +530,6 @@ static DWORD WINAPI HeartbeatThread(LPVOID)
         if (i == 6 || i == 12 || i == 24)
             DumpWindows();
     }
-    return 0;
-}
-
-// One-shot scan for the real Time.deltaTime field. 0x6E803B8 turned out to be
-// static garbage (2.7e17, never changes), so walk the whole data region and
-// keep floats in the 8..30 ms band whose value changes between two samples.
-static DWORD WINAPI DeltaTimeScanThread(LPVOID)
-{
-    for (int i = 0; i < 900 && !ShouldWriteTargetFps(); ++i)
-        Sleep(100);
-    Sleep(3000);
-
-    BYTE* base = ModBase();
-    if (!base)
-        return 0;
-
-    struct Cand { int off; float v; };
-
-    auto scan = [&](std::vector<Cand>& out)
-    {
-        out.clear();
-        out.reserve(4096);
-        for (int off = 0x5597000; off < 0x6D2B000; off += 4)
-        {
-            if ((off & 0xFFF) == 0 && !IsCommitted(base + off, 0x1000))
-                continue;
-            const float f = *(float*)(base + off);
-            if (f >= 0.008f && f <= 0.030f)
-                out.push_back({ off, f });
-        }
-    };
-
-    std::vector<Cand> a, b;
-    scan(a);
-    Sleep(150);
-    scan(b);
-
-    size_t changed = 0;
-    int printed = 0;
-    for (size_t i = 0, j = 0; i < a.size() && j < b.size(); )
-    {
-        if (a[i].off < b[j].off) { ++i; continue; }
-        if (a[i].off > b[j].off) { ++j; continue; }
-        if (a[i].v != b[j].v)
-        {
-            ++changed;
-            if (printed < 40)
-            {
-                Log::Info("dt cand 0x%X = %.6f -> %.6f", a[i].off, a[i].v, b[j].v);
-                ++printed;
-            }
-        }
-        ++i; ++j;
-    }
-
-    Log::Info("dt scan done: %zu hits, %zu changed", a.size(), changed);
     return 0;
 }
 
@@ -1021,10 +993,11 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
     if (worldLoaded && !s_worldLogged)
     {
         s_worldLogged = true;
+        g_timeScale = c.timeScale;
         Log::Info("gate: WORLD entered (cache>=60) -> taking over "
-                  "(targetFps=%d, vsyncOff=%d, every=%d, skipDraws=%d)",
+                  "(targetFps=%d, vsyncOff=%d, every=%d, skipDraws=%d, timeScale=%.2f)",
                   c.targetFpsValue, c.disableVSync ? 1 : 0,
-                  c.renderEveryNFrames, c.skipDraws ? 1 : 0);
+                  c.renderEveryNFrames, c.skipDraws ? 1 : 0, c.timeScale);
 
         const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
         if (skip && g_ctxVtbl)
@@ -1878,6 +1851,17 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 
+    {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        void* qpc = k32 ? GetProcAddress(k32, "QueryPerformanceCounter") : nullptr;
+        if (qpc &&
+            MH_CreateHook(qpc, (void*)Hook_QPC, (void**)&g_origQPC) == MH_OK &&
+            MH_EnableHook(qpc) == MH_OK)
+            Log::Info("QueryPerformanceCounter hooked (timeScale=%.2f)", g_timeScale);
+        else
+            Log::Info("QueryPerformanceCounter hook failed");
+    }
+
 
 
     CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
@@ -1886,8 +1870,6 @@ void Hooks::Init()
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
 
-    // one-shot deltaTime field scan once the world is running
-    CreateThread(nullptr, 0, DeltaTimeScanThread, nullptr, 0, nullptr);
 }
 
 
