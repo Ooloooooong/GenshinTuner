@@ -505,6 +505,62 @@ static DWORD WINAPI HeartbeatThread(LPVOID)
     return 0;
 }
 
+// One-shot scan for the real Time.deltaTime field. 0x6E803B8 turned out to be
+// static garbage (2.7e17, never changes), so walk the whole data region and
+// keep floats in the 8..30 ms band whose value changes between two samples.
+static DWORD WINAPI DeltaTimeScanThread(LPVOID)
+{
+    for (int i = 0; i < 900 && !ShouldWriteTargetFps(); ++i)
+        Sleep(100);
+    Sleep(3000);
+
+    BYTE* base = ModBase();
+    if (!base)
+        return 0;
+
+    struct Cand { int off; float v; };
+
+    auto scan = [&](std::vector<Cand>& out)
+    {
+        out.clear();
+        out.reserve(4096);
+        for (int off = 0x5597000; off < 0x6D2B000; off += 4)
+        {
+            if ((off & 0xFFF) == 0 && !IsCommitted(base + off, 0x1000))
+                continue;
+            const float f = *(float*)(base + off);
+            if (f >= 0.008f && f <= 0.030f)
+                out.push_back({ off, f });
+        }
+    };
+
+    std::vector<Cand> a, b;
+    scan(a);
+    Sleep(150);
+    scan(b);
+
+    size_t changed = 0;
+    int printed = 0;
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size(); )
+    {
+        if (a[i].off < b[j].off) { ++i; continue; }
+        if (a[i].off > b[j].off) { ++j; continue; }
+        if (a[i].v != b[j].v)
+        {
+            ++changed;
+            if (printed < 40)
+            {
+                Log::Info("dt cand 0x%X = %.6f -> %.6f", a[i].off, a[i].v, b[j].v);
+                ++printed;
+            }
+        }
+        ++i; ++j;
+    }
+
+    Log::Info("dt scan done: %zu hits, %zu changed", a.size(), changed);
+    return 0;
+}
+
 // Suspend every thread, read its RIP, map it back to the main module RVA and
 // log it. Called once when the render loop freezes, so the log tells us the
 // exact function the main thread is stuck in.
@@ -1044,30 +1100,6 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
             }
         }
     }
-    else if (c.enabled)
-    {
-        // Read-only probe: dump the floats around the Time struct so we can
-        // identify the real deltaTime field. 0x6E803B8 turned out to hold
-        // 2.7e17, i.e. it is not deltaTime.
-        static unsigned long long probeTick = 0;
-        if ((probeTick++ % 600) == 0)
-        {
-            BYTE* base = ModBase();
-            char line[640] = {};
-            int n = 0;
-            for (int off = 0x6E80390; off <= 0x6E803E0; off += 4)
-            {
-                if (!base || !IsCommitted(base + off, 4))
-                    continue;
-                const float f = *(float*)(base + off);
-                n += sprintf_s(line + n, sizeof(line) - n, "%X=%g ", off, f);
-                if (n > (int)sizeof(line) - 32)
-                    break;
-            }
-            Log::Info("time probe: %s", line);
-        }
-    }
-
     if (c.writeEveryFrame)
         ProbeAndLock();
 
@@ -1853,6 +1885,9 @@ void Hooks::Init()
 
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
+
+    // one-shot deltaTime field scan once the world is running
+    CreateThread(nullptr, 0, DeltaTimeScanThread, nullptr, 0, nullptr);
 }
 
 
