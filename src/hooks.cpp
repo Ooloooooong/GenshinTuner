@@ -97,7 +97,6 @@ static volatile unsigned long long g_totalPresents = 0;
 static volatile bool g_drawEnabled = true;
 static volatile unsigned long long g_drawCalls = 0;
 static volatile unsigned long long g_drawsThisFrame = 0;
-static bool g_nextPresent = true;
 static volatile unsigned long long g_realPresents = 0;
 static void* g_ctxVtbl = nullptr;   // immediate context vtable, for lazy hooks
 static volatile float g_ovFps   = 0.0f;
@@ -934,9 +933,13 @@ static bool ShouldWriteTargetFps()
 }
 
 // shared per-frame work; returns false when this frame must not be presented
-static bool PreFrame(UINT sync, UINT& outSync)
+static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
 {
     Config& c = Config::Get();
+
+    // Whether the draw calls of THIS frame were let through (set one frame
+    // earlier, because the draw hooks run before Present).
+    outRendered = g_drawEnabled;
 
     ++g_totalPresents;
 
@@ -1055,37 +1058,28 @@ static bool PreFrame(UINT sync, UINT& outSync)
     // ---- render throttle + draw skip --------------------------------------
     ++g_presentCounter;
 
-    bool doPresent = true;
-
     if (effEvery > 1)
     {
-        // The draw hooks run before Present, so the decision for a frame has
-        // to be made one frame early.
+        // Present is called on EVERY logic frame, so external fps counters
+        // (RTSS / Afterburner / game bar) report the logic rate. Only the
+        // draw calls and clears are dropped, so the GPU redraws the scene once
+        // every N frames while the CPU keeps stepping logic at full speed.
         //
-        // Do NOT gate this on g_drawsThisFrame: on a skipped frame no draw hook
-        // runs, so it reads 0 and the next frame would be treated as "light"
-        // and rendered again -- turning 1/10 into 1/2. The loading gate already
-        // guarantees we only get here inside the world, so every frame here is
-        // a real scene frame.
-        doPresent = g_nextPresent;
-
-        const bool nextPresent = ((g_presentCounter + 1) % effEvery) == 0;
-
+        // The decision is made one frame early because the draw hooks run
+        // before Present.
+        const bool renderFrame = (g_presentCounter % effEvery) == 0;
         const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
-        g_drawEnabled = skip ? nextPresent : true;
-        g_nextPresent = nextPresent;
+        g_drawEnabled = skip ? renderFrame : true;
     }
     else
     {
-        doPresent     = true;
         g_drawEnabled = true;
-        g_nextPresent = true;
     }
 
     g_drawsThisFrame = 0;
 
     outSync = c.disableVSync ? 0 : sync;
-    return doPresent;
+    return true;
 }
 
 HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
@@ -1094,10 +1088,22 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
         return E_FAIL;
 
     UINT s = sync;
-    if (!PreFrame(sync, s))
+    bool rendered = true;
+    if (!PreFrame(sync, s, rendered))
         return S_OK;
 
     ++g_realPresents;
+
+    // Logic-only frame: do not advance the swap chain, just let the counter
+    // tick so external fps overlays report the logic rate. Falls back to a
+    // normal present if the driver rejects the flag.
+    if (!rendered && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE))
+    {
+        const HRESULT hr = g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+
     return g_origPresent(sc, s, flags);
 }
 
@@ -1108,10 +1114,19 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
         return E_FAIL;
 
     UINT s = sync;
-    if (!PreFrame(sync, s))
+    bool rendered = true;
+    if (!PreFrame(sync, s, rendered))
         return S_OK;
 
     ++g_realPresents;
+
+    if (!rendered && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE))
+    {
+        const HRESULT hr = g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+
     return g_origPresent1(sc, s, flags, pp);
 }
 
@@ -1139,6 +1154,25 @@ static DrawIndirectFn         g_oDrawIndexedIndirect  = nullptr;
 static DrawIndirectFn         g_oDrawInstancedIndirect = nullptr;
 static DispatchFn             g_oDispatch             = nullptr;
 static DrawIndirectFn         g_oDispatchIndirect     = nullptr;
+
+// Clears are dropped together with the draws on skipped frames, otherwise the
+// back buffer would be wiped to black and the "present the previous frame"
+// trick would flash.
+using ClearRTVFn = void(WINAPI*)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT[4]);
+using ClearDSVFn = void(WINAPI*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
+
+static ClearRTVFn g_oClearRTV = nullptr;
+static ClearDSVFn g_oClearDSV = nullptr;
+
+void WINAPI Hook_ClearRTV(ID3D11DeviceContext* c, ID3D11RenderTargetView* v, const FLOAT col[4])
+{
+    if (g_drawEnabled && g_oClearRTV) g_oClearRTV(c, v, col);
+}
+void WINAPI Hook_ClearDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* v,
+                          UINT flags, FLOAT depth, UINT8 stencil)
+{
+    if (g_drawEnabled && g_oClearDSV) g_oClearDSV(c, v, flags, depth, stencil);
+}
 
 void WINAPI Hook_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b)
 {
@@ -1210,6 +1244,8 @@ static void InstallDrawHooks(void** vtbl, const char* tag)
         { 40, (void*)Hook_DrawInstancedIndirect, (void**)&g_oDrawInstancedIndirect, "DrawInstancedIndirect" },
         { 41, (void*)Hook_Dispatch,              (void**)&g_oDispatch,              "Dispatch" },
         { 42, (void*)Hook_DispatchIndirect,      (void**)&g_oDispatchIndirect,      "DispatchIndirect" },
+        { 50, (void*)Hook_ClearRTV,              (void**)&g_oClearRTV,              "ClearRenderTargetView" },
+        { 53, (void*)Hook_ClearDSV,              (void**)&g_oClearDSV,              "ClearDepthStencilView" },
     };
 
     int ok = 0;
