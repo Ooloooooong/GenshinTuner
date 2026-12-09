@@ -1060,13 +1060,16 @@ static bool PreFrame(UINT sync, UINT& outSync)
     if (effEvery > 1)
     {
         // The draw hooks run before Present, so the decision for a frame has
-        // to be made one frame early. A "light" frame (loading screen, pure UI,
-        // fewer than 64 draws) is never skipped: dropping its only draw call
-        // leaves the back buffer blank and the game hangs on a white screen.
+        // to be made one frame early.
+        //
+        // Do NOT gate this on g_drawsThisFrame: on a skipped frame no draw hook
+        // runs, so it reads 0 and the next frame would be treated as "light"
+        // and rendered again -- turning 1/10 into 1/2. The loading gate already
+        // guarantees we only get here inside the world, so every frame here is
+        // a real scene frame.
         doPresent = g_nextPresent;
 
-        const bool heavy = g_drawsThisFrame >= 64;
-        const bool nextPresent = !heavy || ((g_presentCounter + 1) % effEvery) == 0;
+        const bool nextPresent = ((g_presentCounter + 1) % effEvery) == 0;
 
         const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
         g_drawEnabled = skip ? nextPresent : true;
