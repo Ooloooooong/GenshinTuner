@@ -115,6 +115,7 @@ static int g_rtSkipDraws    = INT_MIN;   // INT_MIN = use config
 static void ApplyPatches(bool apply);
 static bool IsCommitted(const void* addr, size_t len);
 static void InstallDrawHooks(void** vtbl, const char* tag);
+static bool ShouldWriteTargetFps();
 
 // fps meter (counts loop iterations, i.e. logic frames)
 static unsigned long long g_fpsFrames = 0;
@@ -503,6 +504,34 @@ static DWORD WINAPI HeartbeatThread(LPVOID)
     return 0;
 }
 
+static DWORD WINAPI StallWatchThread(LPVOID)
+{
+    unsigned long long last = 0;
+    int same = 0;
+    for (;;)
+    {
+        Sleep(2000);
+        const unsigned long long cur = g_totalPresents;
+        if (cur == last)
+        {
+            if (++same == 2)
+            {
+                BYTE* base = ModBase();
+                int cache = -1;
+                if (base && IsCommitted(base + 0x586E3BC, 4))
+                    cache = *(int*)(base + 0x586E3BC);
+                Log::Info("STALL: no Present for 4s (presents=%llu, cache=%d)", cur, cache);
+            }
+        }
+        else
+        {
+            same = 0;
+            last = cur;
+        }
+    }
+    return 0;
+}
+
 static DWORD WINAPI DumpOnlyThread(LPVOID)
 {
     for (int i = 0; i < 6; ++i)
@@ -554,7 +583,7 @@ static DWORD WINAPI FpsWriterThread(LPVOID)
     unsigned long long ticks = 0;
     for (;;)
     {
-        if (mainTarget && *mainTarget != v)
+        if (mainTarget && *mainTarget != v && ShouldWriteTargetFps())
         {
             const int old = *mainTarget;
             *mainTarget = v;
@@ -837,6 +866,20 @@ static void TickFpsMeter()
 
 static bool g_firstPresent = false;
 
+// The game pins itself to 30 fps while it loads the login scene (the per-frame
+// cache at 0x586E3BC reads 30). Forcing 2000 there makes the scene load run at
+// 2000+ fps and deadlocks it, so we only take over once the game asks for 60+.
+static bool ShouldWriteTargetFps()
+{
+    BYTE* base = ModBase();
+    if (!base)
+        return false;
+    const int* cache = (const int*)(base + 0x586E3BC);
+    if (!IsCommitted(cache, sizeof(int)))
+        return false;
+    return *cache >= 60;
+}
+
 // shared per-frame work; returns false when this frame must not be presented
 static bool PreFrame(UINT sync, UINT& outSync)
 {
@@ -857,7 +900,7 @@ static bool PreFrame(UINT sync, UINT& outSync)
     // 0x55B0764 is the real variable; 0x586E3BC is only the per-frame cache
     // that the game overwrites 60 times a second, which is why writing the
     // cache never stuck.
-    if (c.targetFpsRva > 0 && c.targetFpsValue != 0)
+    if (c.enabled && c.targetFpsRva > 0 && c.targetFpsValue != 0 && ShouldWriteTargetFps())
     {
         int* p = (int*)(ModBase() + c.targetFpsRva);
         if (IsCommitted(p, sizeof(int)))
@@ -1541,7 +1584,7 @@ void Hooks::Init()
 
     Log::Info("module base = %p", (void*)ModBase());
 
-    if (Config::Get().targetFpsRva > 0 && Config::Get().targetFpsValue != 0)
+    if (Config::Get().targetFpsRva > 0 && Config::Get().targetFpsValue != 0 && ShouldWriteTargetFps())
     {
         Config& c = Config::Get();
         int* p = (int*)(ModBase() + c.targetFpsRva);
@@ -1609,6 +1652,7 @@ void Hooks::Init()
 
 
     CreateThread(nullptr, 0, HeartbeatThread, nullptr, 0, nullptr);
+    CreateThread(nullptr, 0, StallWatchThread, nullptr, 0, nullptr);
 
     // one-shot xref scan once the game world is up
     CreateThread(nullptr, 0, AutoScanThread, nullptr, 0, nullptr);
