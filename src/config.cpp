@@ -174,6 +174,7 @@ void Config::Load()
     c.hkDumpCode  = ReadInt(L"HotkeyDumpCode", 0x78);
     c.hkThrottle  = ReadInt(L"HotkeyThrottle", 0x75);
     c.hkFrameLimit = ReadInt(L"HotkeyFrameLimit", 0x76);
+    c.hkSkipDraws  = ReadInt(L"HotkeySkipDraws", 0x74);
 
     ReadHexList(L"DumpCodeRvas", c.dumpCodeRvas);
 

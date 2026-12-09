@@ -45,6 +45,7 @@ struct Config {
     int                     hkDumpCode = 0x78;  // F9
     int                     hkThrottle = 0x75;  // F6  renderEveryN cycle
     int                     hkFrameLimit = 0x76;// F7  frameLimitFps cycle
+    int                     hkSkipDraws = 0x74; // F5  toggle draw skip
 
     // ---- legacy (keeps old ini files loading) ----------------------------
     bool  unlockFrameRate    = false;

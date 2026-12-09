@@ -98,6 +98,7 @@ static volatile unsigned long long g_drawCalls = 0;
 static volatile unsigned long long g_drawsThisFrame = 0;
 static bool g_nextPresent = true;
 static volatile unsigned long long g_realPresents = 0;
+static void* g_ctxVtbl = nullptr;   // immediate context vtable, for lazy hooks
 static volatile float g_ovFps   = 0.0f;
 static volatile float g_ovRender = 0.0f;
 static volatile int   g_ovLimit = 0;
@@ -109,9 +110,11 @@ static unsigned long long g_tfpsWrites = 0;
 // runtime overrides for the two knobs the video cares about
 static int g_rtFrameLimit   = INT_MIN;   // INT_MIN = use config
 static int g_rtRenderEveryN = INT_MIN;   // INT_MIN = use config
+static int g_rtSkipDraws    = INT_MIN;   // INT_MIN = use config
 
 static void ApplyPatches(bool apply);
 static bool IsCommitted(const void* addr, size_t len);
+static void InstallDrawHooks(void** vtbl, const char* tag);
 
 // fps meter (counts loop iterations, i.e. logic frames)
 static unsigned long long g_fpsFrames = 0;
@@ -615,6 +618,18 @@ static void HandleScanHotkeys()
                   v, v > 0 ? 1000.0 / v : 0.0);
     }
 
+    // F5: toggle draw skipping live. enable it only after the world is loaded:
+    // dropping draws during the loading screen deadlocks the render thread.
+    if (c.hkSkipDraws && (GetAsyncKeyState(c.hkSkipDraws) & 1))
+    {
+        const int cur = (g_rtSkipDraws == INT_MIN) ? (c.skipDraws ? 1 : 0) : g_rtSkipDraws;
+        g_rtSkipDraws = cur ? 0 : 1;
+        Log::Info("hotkey: skipDraws -> %d", g_rtSkipDraws);
+
+        if (g_rtSkipDraws && g_ctxVtbl)
+            InstallDrawHooks((void**)g_ctxVtbl, "lazy");
+    }
+
     // single keys, no modifiers: F7 / F8 / F9 / F10
     if (GetAsyncKeyState(c.hkPatchOn) & 1)
     {
@@ -919,7 +934,8 @@ static bool PreFrame(UINT sync, UINT& outSync)
         const bool heavy = g_drawsThisFrame >= 64;
         const bool nextPresent = !heavy || ((g_presentCounter + 1) % effEvery) == 0;
 
-        g_drawEnabled = c.skipDraws ? nextPresent : true;
+        const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
+        g_drawEnabled = skip ? nextPresent : true;
         g_nextPresent = nextPresent;
     }
     else
@@ -1015,31 +1031,31 @@ void WINAPI Hook_DrawAuto(ID3D11DeviceContext* c)
 {
     ++g_drawCalls;
     ++g_drawsThisFrame;
-    if (g_drawEnabled && g_oDrawAuto) g_oDrawAuto(c);
+    if (g_oDrawAuto) g_oDrawAuto(c);   // never skipped: feeds GPU-driven pipelines
 }
 void WINAPI Hook_DrawIndexedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
     ++g_drawsThisFrame;
-    if (g_drawEnabled && g_oDrawIndexedIndirect) g_oDrawIndexedIndirect(c, b, o);
+    if (g_oDrawIndexedIndirect) g_oDrawIndexedIndirect(c, b, o);
 }
 void WINAPI Hook_DrawInstancedIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
     ++g_drawsThisFrame;
-    if (g_drawEnabled && g_oDrawInstancedIndirect) g_oDrawInstancedIndirect(c, b, o);
+    if (g_oDrawInstancedIndirect) g_oDrawInstancedIndirect(c, b, o);
 }
 void WINAPI Hook_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
     ++g_drawCalls;
     ++g_drawsThisFrame;
-    if (g_drawEnabled && g_oDispatch) g_oDispatch(c, x, y, z);
+    if (g_oDispatch) g_oDispatch(c, x, y, z);   // compute feeds culling / streaming
 }
 void WINAPI Hook_DispatchIndirect(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT o)
 {
     ++g_drawCalls;
     ++g_drawsThisFrame;
-    if (g_drawEnabled && g_oDispatchIndirect) g_oDispatchIndirect(c, b, o);
+    if (g_oDispatchIndirect) g_oDispatchIndirect(c, b, o);
 }
 
 static void InstallDrawHooks(void** vtbl, const char* tag)
@@ -1200,7 +1216,9 @@ void HookSwapChain(IDXGISwapChain* sc)
         dev->GetImmediateContext(&ctx);
         if (ctx)
         {
-            InstallDrawHooks(*(void***)ctx, "swapchain-ctx");
+            g_ctxVtbl = *(void***)ctx;
+            if (Config::Get().skipDraws)
+                InstallDrawHooks((void**)g_ctxVtbl, "swapchain-ctx");
             ctx->Release();
         }
         dev->Release();
@@ -1264,7 +1282,11 @@ static void HookPresentGlobally()
     }
 
     if (ctx)
-        InstallDrawHooks(*(void***)ctx, "global-ctx");
+    {
+        g_ctxVtbl = *(void***)ctx;
+        if (Config::Get().skipDraws)
+            InstallDrawHooks((void**)g_ctxVtbl, "global-ctx");
+    }
 
     if (ctx) ctx->Release();
     if (dev) dev->Release();
