@@ -95,6 +95,9 @@ unsigned long long g_presentTicks = 0;
 static volatile unsigned long long g_totalPresents = 0;
 static volatile bool g_drawEnabled = true;
 static volatile unsigned long long g_drawCalls = 0;
+static volatile float g_ovFps   = 0.0f;
+static volatile int   g_ovLimit = 0;
+static volatile int   g_ovEvery = 1;
 
 static int g_overrideFps = INT_MIN;   // INT_MIN = use config
 static unsigned long long g_tfpsWrites = 0;
@@ -1040,10 +1043,6 @@ static void InstallDrawHooks(void** vtbl, const char* tag)
 //  own overlay window: GDI, always on top, click-through.
 //  independent from the swapchain so it survives draw skipping.
 // ---------------------------------------------------------------------------
-static volatile float g_ovFps   = 0.0f;
-static volatile int   g_ovLimit = 0;
-static volatile int   g_ovEvery = 1;
-
 static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_PAINT)
