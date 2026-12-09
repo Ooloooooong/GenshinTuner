@@ -24,6 +24,7 @@ struct Config {
     int   groupSize          = 10;
     bool  forceDeltaTime     = false;  // write fixedDeltaTime into the Time struct
     double timeScale         = 1.0;    // scale the game clock (video's "2x flow")
+    int    virtualFpsMul     = 1;      // repeat Present to inflate fps counters
 
     // ---- memory lock (RVAs relative to the main module) ------------------
     int              targetFpsRva = 0;      // Application.targetFrameRate (single int)

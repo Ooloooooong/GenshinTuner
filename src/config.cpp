@@ -154,6 +154,9 @@ void Config::Load()
     c.timeScale          = (double)ReadFloat(L"TimeScale", 1.0f);
     if (c.timeScale <= 0.0) c.timeScale = 1.0;
     if (c.timeScale > 8.0)  c.timeScale = 8.0;
+    c.virtualFpsMul      = ReadInt(L"VirtualFpsMul", 1);
+    if (c.virtualFpsMul < 1)  c.virtualFpsMul = 1;
+    if (c.virtualFpsMul > 32) c.virtualFpsMul = 32;
 
     c.targetFpsRva = ReadInt(L"TargetFpsRva", 0);
     ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);

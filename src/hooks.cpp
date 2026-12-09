@@ -102,6 +102,7 @@ Present1Fn g_origPresent1 = nullptr;
 using QPCFn = BOOL(WINAPI*)(LARGE_INTEGER*);
 static QPCFn g_origQPC = nullptr;
 static volatile double g_timeScale = 1.0;
+static volatile int g_vfpsMul = 1;   // fake Present repeats per frame
 
 BOOL WINAPI Hook_QPC(LARGE_INTEGER* li)
 {
@@ -994,10 +995,11 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
     {
         s_worldLogged = true;
         g_timeScale = c.timeScale;
+        g_vfpsMul   = c.virtualFpsMul;
         Log::Info("gate: WORLD entered (cache>=60) -> taking over "
-                  "(targetFps=%d, vsyncOff=%d, every=%d, skipDraws=%d, timeScale=%.2f)",
+                  "(targetFps=%d, vsyncOff=%d, every=%d, skipDraws=%d, timeScale=%.2f, vfpsMul=%d)",
                   c.targetFpsValue, c.disableVSync ? 1 : 0,
-                  c.renderEveryNFrames, c.skipDraws ? 1 : 0, c.timeScale);
+                  c.renderEveryNFrames, c.skipDraws ? 1 : 0, c.timeScale, c.virtualFpsMul);
 
         const bool skip = (g_rtSkipDraws == INT_MIN) ? c.skipDraws : (g_rtSkipDraws != 0);
         if (skip && g_ctxVtbl)
@@ -1156,17 +1158,25 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
     if (rendered)
         ++g_realPresents;
 
-    // Logic-only frame: do not advance the swap chain, just let the counter
-    // tick so external fps overlays report the logic rate. Falls back to a
-    // normal present if the driver rejects the flag.
-    if (!rendered && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE))
+    HRESULT hr;
+    if (!rendered)
     {
-        const HRESULT hr = g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
-        if (SUCCEEDED(hr))
-            return hr;
+        hr = g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
+        if (FAILED(hr))
+            hr = g_origPresent(sc, s, flags);
+    }
+    else
+    {
+        hr = g_origPresent(sc, s, flags);
     }
 
-    return g_origPresent(sc, s, flags);
+    // Virtual frames: repeat the (non-sequencing) present so external fps
+    // overlays read logic_rate * mul while the screen still updates normally.
+    const int mul = g_vfpsMul;
+    for (int i = 1; i < mul; ++i)
+        g_origPresent(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE);
+
+    return hr;
 }
 
 HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
@@ -1183,14 +1193,23 @@ HRESULT WINAPI Hook_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
     if (rendered)
         ++g_realPresents;
 
-    if (!rendered && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE))
+    HRESULT hr;
+    if (!rendered)
     {
-        const HRESULT hr = g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
-        if (SUCCEEDED(hr))
-            return hr;
+        hr = g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
+        if (FAILED(hr))
+            hr = g_origPresent1(sc, s, flags, pp);
+    }
+    else
+    {
+        hr = g_origPresent1(sc, s, flags, pp);
     }
 
-    return g_origPresent1(sc, s, flags, pp);
+    const int mul = g_vfpsMul;
+    for (int i = 1; i < mul; ++i)
+        g_origPresent1(sc, 0, flags | DXGI_PRESENT_DO_NOT_SEQUENCE, pp);
+
+    return hr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,6 +1870,9 @@ void Hooks::Init()
     HookPresentGlobally();
     HookIl2Cpp();
 
+    // Only touch the clock when a scale other than 1 is requested: an inline
+    // hook on kernel32 is exactly what the anti-cheat flagged.
+    if (Config::Get().timeScale != 1.0)
     {
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
         void* qpc = k32 ? GetProcAddress(k32, "QueryPerformanceCounter") : nullptr;
