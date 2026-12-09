@@ -157,6 +157,9 @@ void Config::Load()
     c.virtualFpsMul      = ReadInt(L"VirtualFpsMul", 1);
     if (c.virtualFpsMul < 1)  c.virtualFpsMul = 1;
     if (c.virtualFpsMul > 32) c.virtualFpsMul = 32;
+    c.renderSkipEvery    = ReadInt(L"RenderSkipEvery", 0);
+    if (c.renderSkipEvery < 0)  c.renderSkipEvery = 0;
+    if (c.renderSkipEvery > 64) c.renderSkipEvery = 64;
 
     c.targetFpsRva = ReadInt(L"TargetFpsRva", 0);
     ReadHexList(L"TargetFpsOffsets", c.targetFpsOffsets);

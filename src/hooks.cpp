@@ -104,6 +104,39 @@ static QPCFn g_origQPC = nullptr;
 static volatile double g_timeScale = 1.0;
 static volatile int g_vfpsMul = 1;   // fake Present repeats per frame
 
+// Engine scene-render entry, found from the DrawIndexed stack. On skipped
+// frames we overwrite its first byte with RET so the whole scene build is
+// bypassed instead of only the D3D submission.
+static void* g_renderFn = nullptr;
+static bool  g_renderSkipped = false;
+static BYTE  g_renderOrigByte = 0;
+
+static void UpdateRenderSkip(bool skip)
+{
+    if (!g_renderFn || skip == g_renderSkipped)
+        return;
+
+    BYTE* p = (BYTE*)g_renderFn;
+    DWORD old = 0;
+    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &old))
+        return;
+
+    if (skip)
+    {
+        g_renderOrigByte = *p;
+        *p = 0xC3;            // ret
+    }
+    else
+    {
+        *p = g_renderOrigByte;
+    }
+
+    VirtualProtect(p, 1, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 1);
+    g_renderSkipped = skip;
+    Log::Info("render skip -> %d (entry %p)", skip ? 1 : 0, (void*)p);
+}
+
 BOOL WINAPI Hook_QPC(LARGE_INTEGER* li)
 {
     if (!g_origQPC)
@@ -773,6 +806,19 @@ static void HandleScanHotkeys()
             InstallDrawHooks((void**)g_ctxVtbl, "lazy");
     }
 
+    // F8: cycle engine render-entry skip 0 -> 2 -> 4 -> 10 -> 20
+    if (GetAsyncKeyState(VK_F8) & 1)
+    {
+        int v = c.renderSkipEvery;
+        if (v < 2)       v = 2;
+        else if (v < 4)  v = 4;
+        else if (v < 10) v = 10;
+        else if (v < 20) v = 20;
+        else             v = 0;
+        c.renderSkipEvery = v;
+        Log::Info("hotkey: renderSkipEvery -> %d", v);
+    }
+
     // single keys, no modifiers: F7 / F8 / F9 / F10
     if (GetAsyncKeyState(c.hkPatchOn) & 1)
     {
@@ -1175,6 +1221,17 @@ static bool PreFrame(UINT sync, UINT& outSync, bool& outRendered)
 
     g_drawsThisFrame = 0;
 
+    // ---- engine-level render skip ----------------------------------------
+    // Drop the whole scene build on non-rendered frames, not just the D3D
+    // submission. This is what lifts the logic rate above the ~200 CPU wall.
+    {
+        const int every = c.renderSkipEvery;
+        if (g_renderFn && every > 1)
+            UpdateRenderSkip((g_presentCounter % every) != 0);
+        else
+            UpdateRenderSkip(false);
+    }
+
     outSync = c.disableVSync ? 0 : sync;
     return true;
 }
@@ -1305,6 +1362,9 @@ static void DumpCallStack(const char* tag)
     const USHORT n = RtlCaptureStackBackTrace(0, 40, frames, nullptr);
     BYTE* base = ModBase();
     Log::Info("stack dump (%s): %u frames", tag, (unsigned)n);
+
+    static unsigned long long bestSize = 0;
+
     for (USHORT i = 0; i < n; ++i)
     {
         unsigned long long rva = 0;
@@ -1314,8 +1374,31 @@ static void DumpCallStack(const char* tag)
             if (d < 0x20000000ULL)
                 rva = d;
         }
-        Log::Info("  #%u %p rva=0x%llX", (unsigned)i, frames[i], rva);
+
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)frames[i], &imageBase, nullptr);
+        unsigned long long fnRva = 0, size = 0;
+        if (rf)
+        {
+            fnRva = rf->BeginAddress;
+            size  = (unsigned long long)(rf->EndAddress - rf->BeginAddress);
+        }
+
+        Log::Info("  #%u %p rva=0x%llX fn=0x%llX size=0x%llX",
+                  (unsigned)i, frames[i], rva, fnRva, size);
+
+        // The scene render function is the largest engine function on the
+        // stack; D3D/kernel frames have no module RVA.
+        if (rf && rva != 0 && size > 0x800 && size < 0x200000 && size > bestSize)
+        {
+            bestSize = size;
+            g_renderFn = base + fnRva;
+        }
     }
+
+    if (g_renderFn)
+        Log::Info("render entry picked: %p (size=0x%llX)",
+                  g_renderFn, bestSize);
 }
 
 void WINAPI Hook_ClearRTV(ID3D11DeviceContext* c, ID3D11RenderTargetView* v, const FLOAT col[4])
